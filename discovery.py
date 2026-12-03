@@ -25,11 +25,21 @@ def bundled_python(folder: str) -> Optional[str]:
         if os.path.isfile(path):
             return path
     return None
+VENV_PYTHONS = (('.venv', 'bin', 'python'), ('venv', 'bin', 'python'), ('.venv', 'Scripts', 'python.exe'), ('venv', 'Scripts', 'python.exe'))
+
+def venv_python(folder: str) -> Optional[str]:
+    for parts in VENV_PYTHONS:
+        path = os.path.join(folder, *parts)
+        if os.path.isfile(path):
+            return path
+    return None
 
 def resolve_command(python: str, which: Callable[[str], Optional[str]]=shutil.which) -> str:
     if os.path.dirname(python):
         return python
     found = which(python)
+    if not found and python == DEFAULT_PYTHON and (os.name != 'nt'):
+        found = which('python3')
     if not found:
         raise DiscoveryError('The Python command "%s" was not found.\n\nSet Python command in Settings to the Python that runs your Aobana copy.' % python)
     return found
@@ -96,7 +106,7 @@ def resolve(project_dir: str, python_setting: str=DEFAULT_PYTHON, finder: Callab
             raise DiscoveryError('No Aobana program in the folder set in Settings:\n%s\n\nChoose the folder that holds the aobana folder, or clear the setting to use the installed Aobana.' % folder)
         python = python_setting
         if python_setting == DEFAULT_PYTHON:
-            python = bundled_python(folder) or DEFAULT_PYTHON
+            python = bundled_python(folder) or venv_python(folder) or DEFAULT_PYTHON
         return Install(os.path.normpath(folder), resolve_command(python), 'the folder set in Settings')
     installs = finder()
     if len(installs) == 1:

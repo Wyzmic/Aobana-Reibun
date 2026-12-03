@@ -62,7 +62,7 @@ class AobanaError(Exception):
     pass
 BUSY_MESSAGE = 'Aobana is indexing your library. Try again when it has finished.'
 NO_KNOWN_WORDS_MESSAGE = 'i+1 only needs your known words in Aobana, and it has none yet. In Aobana, import them under Settings → Known words (設定 → 既知語), or untick i+1 only.'
-IPLUSONE_NEEDS_20 = 'i+1 only needs Aobana 2.0.'
+IPLUSONE_NEEDS_20 = 'i+1 only needs Aobana 2.0 or later.'
 IPLUSONE_UNKNOWN = 'Could not tell whether Aobana can pick i+1 sentences: it did not answer in time, or its answer could not be read. Try again.'
 NO_ANSWER_MESSAGE = 'Aobana did not answer in time. Try again.'
 
@@ -274,6 +274,18 @@ def _card_highlights(html, bold):
 def plain_text(display_line: str) -> str:
     return _ANY_TAG_RE.sub('', str(display_line or '')).strip()
 
+class NativeClip(bytes):
+    name = None
+_CLIP_BYTES = 16 * 1024 * 1024
+
+def book_clip_name(row) -> str:
+    import hashlib
+    import json
+    span = (row.get('audio') or [{}])[0] if isinstance(row.get('audio'), list) else {}
+    span = span if isinstance(span, dict) else {}
+    line = [str(row.get('file') or ''), span.get('start'), span.get('end')]
+    return 'aobana_book_' + hashlib.sha256(json.dumps(line, ensure_ascii=False).encode('utf-8')).hexdigest()[:24] + '.ogg'
+
 class AobanaClient:
 
     def __init__(self, base_url: str=DEFAULT_BASE_URL, project_dir: str='', python_exe: str=DEFAULT_PYTHON, window: str='hidden', logger: Any=None, on_move: Optional[Callable[[str], None]]=None) -> None:
@@ -289,6 +301,10 @@ class AobanaClient:
         self._owns_server = False
         self._request_lock = threading.Lock()
         self.context_missing_reason = ''
+        self.context_rows: List[Dict[str, Any]] = []
+        self.cuts_failed = 0
+        self.no_ffmpeg = 0
+        self.clips_gone = 0
         self._searching: Optional[Dict[str, Any]] = None
         self._capabilities: Optional[Dict[str, Any]] = None
         self._capabilities_failed = False
@@ -483,6 +499,8 @@ class AobanaClient:
         try:
             payload = resp.json()
         except Exception:
+            payload = None
+        if not isinstance(payload, dict):
             raise AobanaError('Aobana returned a response that was not JSON.')
         if payload.get('aborted'):
             raise AobanaError('Aobana cancelled the query.')
@@ -491,9 +509,12 @@ class AobanaClient:
             raise ReadingUnfit(query)
         results = payload.get('results')
         if isinstance(results, list):
+            results = [row for row in results if isinstance(row, dict)]
             for row in results:
-                if isinstance(row, dict) and isinstance(row.get('display_line'), str):
+                if isinstance(row.get('display_line'), str):
                     row['display_line'] = unwrap_aobana_spans(_CLASSED_BOLD_RE.sub('<b>', row['display_line']))
+                elif 'display_line' in row:
+                    row['display_line'] = ''
         return SearchResults(results if isinstance(results, list) else [], payload.get('outside_media'), payload.get('global_total'), payload.get('learn') if learn else None)
 
     @property
@@ -606,7 +627,7 @@ class AobanaClient:
             return 'Aobana has no database. Index the library in Aobana.'
         settings = self._library_get('/api/library/settings')
         media = settings.get('media') or {}
-        names = {'subs': 'Subtitles', 'books': 'Books', 'manga': 'Manga', 'custom': 'Custom'}
+        names = {'subs': 'Subtitles', 'books': 'Books', 'manga': 'Manga', 'audio': 'Audiobooks', 'custom': 'Custom'}
         disabled = [names[kind] for kind in selected_media if media.get(kind) is False]
         outside = list(dict.fromkeys((str(name) for d in diagnostics for name in d.get('outside_media', []))))
         messages = []
@@ -635,9 +656,13 @@ class AobanaClient:
         try:
             payload = resp.json()
         except Exception:
+            payload = None
+        if not isinstance(payload, dict):
             raise AobanaError('Aobana context returned a response that was not JSON.')
         lines, match = (payload.get('lines'), payload.get('match'))
         self.context_missing_reason = ''
+        rows = payload.get('rows')
+        self.context_rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
         if not isinstance(lines, list):
             self.context_missing_reason = 'old_server'
             return None
@@ -662,6 +687,50 @@ class AobanaClient:
         if not str(resp.headers.get('Content-Type', '')).startswith('image/'):
             return None
         return resp.content or None
+
+    def native_audio(self, row):
+        if not row.get('audio'):
+            return None
+        try:
+            with self._request_lock:
+                if row.get('media_type') == 'audio':
+                    return self._clip('/api/audiobook/clip/aobana-book-%d.ogg' % int(row.get('rowid')), book_clip_name(row), book=True)
+        except AobanaBusy:
+            raise
+        except Exception as error:
+            if self.logger:
+                self.logger.error('Aobana native audio missing for row %s: %s' % (row.get('rowid'), error))
+        return None
+
+    def _clip(self, url, name, book=False):
+        with requests.get(self.base_url + url, timeout=_SEARCH_TIMEOUT_S, stream=True, allow_redirects=False) as result:
+            if result.status_code == 503:
+                try:
+                    busy = result.json().get('busy') is True
+                except Exception:
+                    busy = False
+                if busy:
+                    raise AobanaBusy(BUSY_MESSAGE)
+            if name and result.status_code in (502, 503):
+                self.cuts_failed += 1
+                self.no_ffmpeg += result.status_code == 503
+            if book and result.status_code == 404:
+                self.clips_gone += 1
+            result.raise_for_status()
+            if result.status_code != 200 or result.headers.get('Content-Type', '').split(';')[0] != 'audio/ogg':
+                return None
+            chunks, size = ([], 0)
+            for chunk in result.iter_content(65536):
+                size += len(chunk)
+                if size > _CLIP_BYTES:
+                    return None
+                chunks.append(chunk)
+            content = b''.join(chunks)
+            if not content.startswith(b'OggS'):
+                return None
+            clip = NativeClip(content)
+            clip.name = name
+            return clip
 
     def locate(self, pieces: List[str], media: str='') -> List[Dict[str, Any]]:
         params = {'text': list(pieces)}
@@ -741,7 +810,7 @@ def context_wrap(sentence_html: str, lines: List[str], match: int, furigana: boo
         text = render_sentence(text, furigana=furigana, bold=False)
         if text:
             (before if i < match else after).append(text)
-    joiner = '' if media == 'epub' else CONTEXT_JOINER
+    joiner = '' if media in ('epub', 'audio') else CONTEXT_JOINER
     out = ''
     if before:
         out += '<span class="%s">%s%s</span>' % (CONTEXT_CLASS, _join_lines(before, joiner), _gap(before[-1], joiner))
@@ -954,7 +1023,7 @@ def held_sentences(field_value: str):
             texts.add(text)
     return (keys, texts)
 
-def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str='', custom: bool=False):
+def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str='', custom: bool=False, audio: bool=False):
     target = _card_text(sentence_html)
     if not target:
         return (None, False)
@@ -962,14 +1031,19 @@ def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str=
     if not pieces:
         return (None, False)
     want = _WS_RE.sub('', target)
-    exact, stripped = ([], [])
-    for row in client.locate(pieces):
-        kind = _match_kind(want, row.get('clean_text'))
-        if kind == 2:
-            exact.append(row)
-        elif kind == 1:
-            stripped.append(row)
-    hits = exact or stripped
+
+    def matching(rows, media=None):
+        exact, stripped = ([], [])
+        for row in rows:
+            kind = _match_kind(want, row.get('clean_text')) if media in (None, row.get('media_type')) else 0
+            if kind == 2:
+                exact.append(row)
+            elif kind == 1:
+                stripped.append(row)
+        return exact or stripped
+    hits = matching(client.locate(pieces, media='audio'), 'audio') if audio else []
+    if not hits:
+        hits = matching(client.locate(pieces))
     if not hits and custom:
         hits = _locate_custom(client, target)
     if not hits:
@@ -1001,7 +1075,7 @@ def sentence_window(client: 'AobanaClient', sentence_html: str, title_hint: str,
             want = _WS_RE.sub('', _card_text(sentence_html))
             if text is None or (want and _match_kind(want, text)):
                 return (row, False, got)
-    row, amb = locate_sentence(client, sentence_html, title_hint, custom=tagged is not None and tagged['media_type'] == 'custom')
+    row, amb = locate_sentence(client, sentence_html, title_hint, custom=tagged is not None and tagged['media_type'] == 'custom', audio=tagged is not None and tagged['media_type'] == 'audio')
     if row is None:
         return (None, False, None)
     return (row, amb, client.context(row, before, after))

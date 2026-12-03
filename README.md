@@ -12,10 +12,10 @@ Three sources, each optional:
   live action and YouTube, through the Nadeshiko API (an API key).
 - **[Immersion Kit](https://www.immersionkit.com)**: sentences with a screenshot, audio and an
   English translation from anime, drama and games. No key.
-- **[Aobana](https://github.com/Wyzmic/Aobana)**: your own subtitles, books, manga and Custom
-  files, searched on your computer. Sentences with furigana, their source title, context lines
-  and a manga page's image; with *i+1 only*, only sentences where the word is the one you don't
-  know yet, by the known words Aobana imported from your decks.
+- **[Aobana](https://github.com/Wyzmic/Aobana)**: your own subtitles, books, manga, audiobooks and
+  Custom files, searched on your computer. Sentences with furigana, their source title, context
+  lines, a manga page's image and an audiobook sentence's audio; with *i+1 only*, only sentences
+  where the word is the one you don't know yet, by the known words Aobana imported from your decks.
 
 On every source, a *Reading field*, or furigana in the word field (`的[まと]`), gives only
 sentences where the word is read that way: 的 read まと, not 目的 or 的 read てき.
@@ -36,14 +36,17 @@ From [AnkiWeb](https://ankiweb.net/shared/info/1429349152): in Anki, open **Tool
 press **Get Add-ons...**, enter the code **1429349152** and restart Anki. Or download
 `AobanaReibun.ankiaddon` from the [release](https://github.com/Wyzmic/Aobana-Reibun/releases/latest)
 and open it with Anki, then restart. Requires Anki with Qt 6 (tested on 26.9) and, for the
-Aobana source, Aobana 2.0 or later (1.9 works without Custom, the reading field and i+1 only).
+Aobana source, Aobana 2.0 or later (1.9 works without Custom, the reading field and i+1 only);
+audiobooks need Aobana 3.2 or later.
 
 ## Setup
 
 1. Open `Tools → Aobana Reibun → Settings`, and paste your Nadeshiko API key
    (`Get key` opens https://nadeshiko.co/user/developer).
 2. Aobana needs no setup when it is installed: the add-on finds it. For a portable or source
-   copy, set `Aobana folder` to the folder that holds the `aobana` folder.
+   copy, set `Aobana folder` to the folder that holds the `aobana` folder. A source copy runs with
+   its own `.venv` or `venv` Python when it has one, else with `python` (`python3` on a Mac or
+   Linux that has no `python`).
 3. Set default fields in Settings, or choose them in the run dialog.
 
 ## Running
@@ -56,12 +59,18 @@ Aobana source, Aobana 2.0 or later (1.9 works without Custom, the reading field 
     audio fields, and optionally a `Translation` field for the sentence's English (or Spanish)
     translation. `Bold` marks the word, and `Bold ending` (on) marks a verb's or adjective's ending
     with it, 食べました, not only 食べ; the particles after it never are.
-  - `Aobana`: `Subtitles`, `Books`, `Manga` and `Custom` (your own `.txt` and `.md` files in
-    Aobana); a sentence field, and optionally a source field for the episode or book title and
-    an image field for a manga sentence's page.
+  - `Aobana`: `Subtitles`, `Books`, `Manga`, `Audiobooks` and `Custom` (your own `.txt` and `.md`
+    files in Aobana); a sentence field, and optionally a source field for the episode or book
+    title, an image field for a manga sentence's page and an audio field for an audiobook
+    sentence's audio.
+    `Audiobooks` (off by default, Aobana 3.2 or later) searches your audiobooks too. Each of their sentences
+    comes with its audio, cut from the book's audio file: into the `Audio` field, or after the
+    sentence when that is `(none)`. `Req. Audio` picks only a sentence that has audio; when none
+    has, the note is left as it is and the summary says why.
     `Context` puts the lines before and after the sentence into the sentence field with it,
     a full-width space between them, none after a line that already ends in 。、！？」』） and the
-    like, and none between a book's lines.
+    like, and none between a book's or an audiobook's lines. With `Context media`'s `Audio` ticked,
+    the context lines' audio goes with the sentence's, in reading order.
     `i+1 only` (off by default) picks only a sentence where the searched word is the only one you
     don't know, by the known words you imported in Aobana (Settings → Known words, from your
     decks or a file). With none imported, the run stops before any note is searched and says
@@ -142,11 +151,13 @@ change in Settings and save replaces that remembered choice, and options you lea
   every source), *Reviewer hotkeys: Replace* and *Reviewer hotkeys: Append* (three shortcuts each).
 - `Aobana`: *Server*: where Aobana is (blank finds the installed one; `Browse…` picks a folder),
   its URL (shown, not typed: the add-on starts its own Aobana on port 5010, or the free port it
-  moved to, so your Aobana app keeps its own), auto-start and console window. *Search*: the Subtitles, Books, Manga and Custom
-  corpora (Aobana searches only those ticked), i+1 only, a title limit (`Choose…` lists the
+  moved to, so your Aobana app keeps its own), auto-start and console window. *Search*: the Subtitles, Books, Manga, Audiobooks and Custom
+  corpora (Aobana searches only those ticked; with none ticked, all but Audiobooks), Require
+  Audio, i+1 only, a title limit (`Choose…` lists the
   titles in your Aobana), length limits, pool size and pick strategy. *Fallback*: its switch,
   limits and strategy, and If none found. *Fields & output*: furigana, bold, `No （names）`, No
-  note numbers, sentences per note, No repeats, the context window and default fields.
+  note numbers, sentences per note, No repeats, the context window with its lines' audio, and
+  default fields.
   *Known words for Aobana*: see below.
 - `Nadeshiko`: *Account*: API key and URL. *Search*: categories, Require Image & Audio, length
   limits, pool size, pick strategy and requests per note for a reading. *Fallback*: its switch
@@ -166,7 +177,7 @@ The add-on ships with the developer's recommended settings. Change any of them i
 | sentence length | 27 to 50 | 6 to 50 | 6 to 50 |
 | pool, pick | 25, random from pool | 500, random from pool | 5 per title, random from pool |
 | fallback | **off** (25, 2 to 200, random when on) | **on** (500, 2 to 200, random; on your computer) | **on** (2 to 200, random; no extra request) |
-| sources | anime, live action, YouTube | Subtitles, Books, Manga, Custom | anime, drama, games |
+| sources | anime, live action, YouTube | Subtitles, Books, Manga, Custom; Audiobooks off | anime, drama, games |
 | options | bold; furigana off | furigana, bold, No note numbers; i+1 only off | bold; furigana off |
 
 Aobana counts sentence length without furigana readings or most punctuation. Fields left blank in
@@ -177,8 +188,8 @@ Settings are chosen in the run dialog.
 - **Found automatically.** On Windows through its installer's registration, on Linux in
   `~/.local/share/aobana-app`, on macOS in `Aobana.app`, and started with Aobana's own Python.
   If there are two installs, or the folder in Settings is missing, the add-on says so.
-  Aobana 1.9 still gives sentences, but Custom, the Reading field and i+1 only need 2.0:
-  the summary says when one of them was not used.
+  Aobana 1.9 still gives sentences, but Custom, the Reading field and i+1 only need 2.0 or
+  later, and audiobooks 3.2 or later: the summary says when one of them was not used.
 - **Started for the run, then stopped.** If Aobana already answers on the add-on's port (5010),
   it is used as it is and left running. Otherwise the add-on starts it and stops it when you
   close the summary. If another program holds 5010, or the system won't let Aobana use it, the
@@ -201,6 +212,13 @@ Settings are chosen in the run dialog.
 - **Manga page images.** With an `Image` field chosen, a sentence from a manga brings its page
   image (Aobana keeps it beside the `.mokuro` file). A page without one is counted in the
   summary.
+- **Audiobook sentences and their audio.** With `Audiobooks` ticked, a sentence from an audiobook
+  brings its audio: Aobana cuts the sentence out of the book's audio file, and the add-on saves it
+  in Anki's media folder as `aobana_book_….ogg`, one file per sentence however often it is picked.
+  Aobana needs ffmpeg on your computer to cut it. Without ffmpeg, when a cut fails, or when the
+  book's audio file is not in Aobana's Audiobooks folder or Audio folders (オーディオブックフォルダ,
+  音声のフォルダ), the note still gets its sentence and the summary says which of the three it was. Unticked, no audiobook
+  sentence is picked.
 - **Text, not markup.** A line that quotes Anki's own syntax, `[sound:…]` or `{{c1::…}}`, reaches
   the card as text: it plays nothing and makes no cloze.
 
@@ -216,7 +234,8 @@ add-on says so when Anki starts and in Settings.
 
 ## How Nadeshiko is used
 
-- Each key may send 150 requests a minute and 5,000 a month. Searches are spaced at least
+- Each key may send 150 requests a minute, and each account 10,000 a month (more for Nadeshiko's
+  Patreon supporters). Searches are spaced at least
   0.4 seconds apart across the add-on. A rate-limited request waits `Retry-After`, or 20 then
   40 seconds, before retrying. Repeated limits stop the run and keep what was found. A spent
   quota or a rejected key also stops the run, and the summary says why.
