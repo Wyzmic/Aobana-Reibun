@@ -9,7 +9,7 @@ you are reviewing. *Reibun* (例文) is Japanese for "example sentence".
 Three sources, each optional:
 
 - **[Nadeshiko](https://nadeshiko.co)**: sentences with a screenshot and audio from anime,
-  live action and YouTube, through the Nadeshiko API (an API key).
+  live action, YouTube and audiobooks, through the Nadeshiko API (needs an API key).
 - **[Immersion Kit](https://www.immersionkit.com)**: sentences with a screenshot, audio and an
   English translation from anime, drama and games. No key.
 - **[Aobana](https://github.com/Wyzmic/Aobana)**: your own subtitles, books, manga, audiobooks and
@@ -35,7 +35,7 @@ What is different from AnkiAutoImage, item by item: the
 From [AnkiWeb](https://ankiweb.net/shared/info/1429349152): in Anki, open **Tools → Add-ons**,
 press **Get Add-ons...**, enter the code **1429349152** and restart Anki. Or download
 `AobanaReibun.ankiaddon` from the [release](https://github.com/Wyzmic/Aobana-Reibun/releases/latest)
-and open it with Anki, then restart. Requires Anki with Qt 6 (tested on 26.9) and, for the
+and open it with Anki, then restart. Requires Anki with Qt 6 (tested on 26.11) and, for the
 Aobana source, Aobana 2.0 or later (1.9 works without Custom, the reading field and i+1 only);
 audiobooks need Aobana 3.2 or later.
 
@@ -55,7 +55,7 @@ audiobooks need Aobana 3.2 or later.
   right-click `Aobana Reibun` fills the selected notes. The Browser entries sit under
   AnkiAutoImage's `Auto Images` when that add-on is installed.
 - Pick the source with the tabs at the top, then the `Query field` holding the word.
-  - `Nadeshiko`: `Anime`, `Live Action`, `YouTube` and `Req. Image & Audio`; sentence, image and
+  - `Nadeshiko`: `Anime`, `Live Action`, `YouTube`, `Audiobooks` (off by default) and `Req. Image & Audio`; sentence, image and
     audio fields, and optionally a `Translation` field for the sentence's English (or Spanish)
     translation. `Bold` marks the word, and `Bold ending` (on) marks a verb's or adjective's ending
     with it, 食べました, not only 食べ; the particles after it never are.
@@ -72,7 +72,7 @@ audiobooks need Aobana 3.2 or later.
     like, and none between a book's or an audiobook's lines. With `Context media`'s `Audio` ticked,
     the context lines' audio goes with the sentence's, in reading order.
     `i+1 only` (off by default) picks only a sentence where the searched word is the only one you
-    don't know, by the known words you imported in Aobana (Settings → Known words, from your
+    don't know, by the known words you imported in Aobana (Settings → Data → Known words, from your
     decks or a file). With none imported, the run stops before any note is searched and says
     why; `If none found` does not fill those notes either. A note with no i+1 sentence gets
     nothing, and the summary says why: the word is already known, the query is not one word, or
@@ -100,7 +100,9 @@ audiobooks need Aobana 3.2 or later.
   (辛い with たべる), the note is left as it is and the summary counts it: "No sentence with the
   word in that reading". Each tab keeps its own Reading field, and a source under `If none found`
   uses its own tab's.
-- `If filled`: Skip a field that already has content, Replace it, or Append to it. Append never
+- `If filled`: Skip a field that already has content, Replace it, or Append to it. With Skip, a note
+  that has its sentence gets only that sentence's own audio, picture and source, never another
+  sentence's; when there is none, the field stays empty and the summary says so. Append never
   adds a sentence the note already has. Aobana also offers `Add context`,
   which keeps the sentence already on the card, finds it in your library and puts its context
   around it. Running it again replaces that context instead of stacking it.
@@ -108,7 +110,7 @@ audiobooks need Aobana 3.2 or later.
   The old file stays in Anki's media folder. A run is one undo step (Edit → Undo Aobana Reibun).
 - `If none found`: tick the other sources to try them in turn when the tab's own finds nothing
   for a note, and `⇄` swaps their order. Settings can set it too. Each writes to the fields on its own tab. One summary
-  and one undo step for the whole run. The tab's hotkey follows the same order.
+  and one undo step for the whole run. The tab's Replace hotkey follows the same order.
 - `No repeats` (Aobana): no sentence goes to two notes in one run.
 - `Add context` ticks `Include context` and locks it while chosen; another choice puts your own tick back.
 - The dialog remembers each source's choices and stays open after a run. A field you pick is
@@ -120,7 +122,7 @@ audiobooks need Aobana 3.2 or later.
   already filled (no search sent); skipped, the note type has no field of that name (named);
   skipped, the note type has none of the fields; found, but nothing to write; deleted during the run.
 
-Review hotkeys (change them in Settings → General; on a Mac, Cmd instead of Ctrl):
+Review hotkeys (change them in Settings → General; on a Mac, ⌘ instead of Ctrl):
 - Aobana sentence: `Ctrl+Shift+W` replaces, `Ctrl+Alt+W` appends
 - Nadeshiko sentence, image and audio: `Ctrl+Shift+O` replaces, `Ctrl+Alt+O` appends
 - Immersion Kit sentence, image and audio: `Ctrl+Shift+K` replaces, `Ctrl+Alt+K` appends
@@ -136,7 +138,7 @@ when i+1 only cannot run (no known words in Aobana): then nothing else runs. Whe
 finds nothing, its message has a `Settings` button left of OK: it opens the run dialog on that
 card, on the hotkey's tab, to change an option and try again. Run fills the card; Cancel goes back
 to it. They work in Anki's main window, not in the Browser.
-Saved hotkey changes take effect at once; a blank shortcut disables it. The fields saved for the
+Saved hotkey changes take effect at once; a blank shortcut disables the hotkey. The fields saved for the
 card's note type come first, then the tab's last saved ones. A field that the card's note type lacks is taken from Settings instead, then guessed by name
 (Sentence1, Sentence, Text). The sentence field must differ from the query field. If no
 suitable field is on the card, set the default sentence field in Settings.
@@ -148,13 +150,15 @@ one page in sections. The run dialog and the hotkeys remember your last choices;
 change in Settings and save replaces that remembered choice, and options you leave alone keep it.
 
 - `General`: *Run dialog* (whether If filled starts on Replace, and the default Reading field for
-  every source), *Reviewer hotkeys: Replace* and *Reviewer hotkeys: Append* (three shortcuts each).
-- `Aobana`: *Server*: where Aobana is (blank finds the installed one; `Browse…` picks a folder),
+  every source), *Written to notes (all sources)* (the audio's volume and the tags, below),
+  *Reviewer hotkeys: Replace* and *Reviewer hotkeys: Append* (three shortcuts each).
+- `Aobana`: *Server*: where Aobana is (blank finds the installed one; `Browse...` picks a folder),
   its URL (shown, not typed: the add-on starts its own Aobana on port 5010, or the free port it
   moved to, so your Aobana app keeps its own), auto-start and console window. *Search*: the Subtitles, Books, Manga, Audiobooks and Custom
   corpora (Aobana searches only those ticked; with none ticked, all but Audiobooks), Require
-  Audio, i+1 only, a title limit (`Choose…` lists the
-  titles in your Aobana), length limits, pool size and pick strategy. *Fallback*: its switch,
+  Audio, i+1 only, a limit to one or more titles (`Choose...` lists the titles in your Aobana to
+  tick, and `Clear` searches everything again; a title that is no longer there is named in the
+  run's summary), length limits, pool size and pick strategy. *Fallback*: its switch,
   limits and strategy, and If none found. *Fields & output*: furigana, bold, `No （names）`, No
   note numbers, sentences per note, No repeats, the context window with its lines' audio, and
   default fields.
@@ -163,9 +167,21 @@ change in Settings and save replaces that remembered choice, and options you lea
   limits, pool size, pick strategy and requests per note for a reading. *Fallback*: its switch
   (`Search again with the fallback settings`), limits and strategy, and If none found. *Fields &
   output*: bold, bold ending, furigana, the translation language and default fields.
-- `Immersion Kit`: *Search*: categories, Req. Image, length limits, examples per title and pick
+- `Immersion Kit`: *Search*: categories, Require an image, length limits, examples per title and pick
   strategy. *Fallback*: its switch (on), limits and strategy, and If none found. *Fields & output*:
   default fields, furigana, bold, No (names), and the context window with its lines' images and audio.
+
+- **Audio volume** (100, 75, 50 or 25%): how loud the audio written to a note is, from any source.
+  100% is the source's own file, byte for byte; the other steps are quieter, never louder, and lose
+  no quality, since the file's own volume setting is changed and nothing is encoded again. The file's
+  name tells the volume (`nade_….v50.mp3`), so audio already on your cards stays as it is. When a
+  file's volume cannot be changed, the note gets no audio and the summary says so.
+- **Tags for filled notes** (`aobana` to begin with; a space between two, blank for none): every note
+  the add-on writes to gets them, in the same undo step. A note that was skipped, or that nothing was
+  found for, gets none. When you run it on notes that an earlier run filled, those get the tags too,
+  and the summary counts them apart: "Tagged, filled by an earlier run". They are known by the names
+  of the add-on's own files (`aobana_…`, `nade_…`, `ik_…`) or by the mark around an Aobana sentence.
+  So a tag you take off a filled note comes back when you run the add-on on that note again.
 
 ## Shipped settings
 
@@ -177,8 +193,10 @@ The add-on ships with the developer's recommended settings. Change any of them i
 | sentence length | 27 to 50 | 6 to 50 | 6 to 50 |
 | pool, pick | 25, random from pool | 500, random from pool | 5 per title, random from pool |
 | fallback | **off** (25, 2 to 200, random when on) | **on** (500, 2 to 200, random; on your computer) | **on** (2 to 200, random; no extra request) |
-| sources | anime, live action, YouTube | Subtitles, Books, Manga, Custom; Audiobooks off | anime, drama, games |
+| sources | anime, live action, YouTube; audiobooks off | Subtitles, Books, Manga, Custom; Audiobooks off | anime, drama, games |
 | options | bold; furigana off | furigana, bold, No note numbers; i+1 only off | bold; furigana off |
+
+Every source writes its audio at 100% of its volume, and the notes filled get the tag `aobana`.
 
 Aobana counts sentence length without furigana readings or most punctuation. Fields left blank in
 Settings are chosen in the run dialog.
@@ -201,14 +219,14 @@ Settings are chosen in the run dialog.
   parallel requests would silently skip notes.
 - **One search at a time, with a window that cancels.** A hotkey holds Anki until its sentence
   arrives (the card can't be answered meanwhile): nothing shows for the first second, then a small
-  window, "Searching…", whose bar for Aobana follows Aobana's own estimate from 3 seconds. It
+  window, "Searching...", whose bar for Aobana follows Aobana's own estimate from 3 seconds. It
   closes itself when done; **Cancel** or Esc stops the search and leaves the card as it was. A run
   shows a progress window with the time left for the whole run, from the average per note so
   far, and whose Cancel stops at once. A hotkey or a run started while another
-  search is going starts nothing and says "Still searching…". Errors are a message naming the
+  search is going starts nothing and says "Still searching...". Errors are a message naming the
   cause. A long Aobana search may run for up to an hour.
 - **Sentences as Aobana renders them.** Furigana is real `<ruby>`; bold marks the matched word.
-- **Pool size** is how deep the add-on looks before picking: default 500, maximum 2000.
+- **Pool size** is how deep the add-on looks before picking: default 500, maximum 2,000.
 - **Manga page images.** With an `Image` field chosen, a sentence from a manga brings its page
   image (Aobana keeps it beside the `.mokuro` file). A page without one is counted in the
   summary.
@@ -216,17 +234,16 @@ Settings are chosen in the run dialog.
   brings its audio: Aobana cuts the sentence out of the book's audio file, and the add-on saves it
   in Anki's media folder as `aobana_book_….ogg`, one file per sentence however often it is picked.
   Aobana needs ffmpeg on your computer to cut it. Without ffmpeg, when a cut fails, or when the
-  book's audio file is not in Aobana's Audiobooks folder or Audio folders (オーディオブックフォルダ,
-  音声のフォルダ), the note still gets its sentence and the summary says which of the three it was. Unticked, no audiobook
+  book's audio file is not in Aobana's Audiobooks folder or Audio folders, the note still gets its sentence and the summary says which of the three it was. Unticked, no audiobook
   sentence is picked.
 - **Text, not markup.** A line that quotes Anki's own syntax, `[sound:…]` or `{{c1::…}}`, reaches
   the card as text: it plays nothing and makes no cloze.
 
 ## Known words for Aobana
 
-While Anki is open, the add-on answers Aobana on `127.0.0.1:5020`, so Aobana's Settings → Known
-words can list your decks and import the words of the decks you pick (for i+1 only). It is on by
-default. It reads your collection and never changes it, and only programs on this computer can
+While Anki is open, the add-on responds to Aobana on `127.0.0.1:5020`, so Aobana's Settings → Data →
+Known words can list your decks and import the words of the decks you pick (for the i+N levels,
+difficulty sorting and known-word counts). It is on by default. It reads your collection and never changes it, and only programs on this computer can
 ask; Aobana sends a header no web page can. Turn it off, or move it to another port, under
 Settings → Aobana → *Known words for Aobana*. Aobana has no field for the port: set `reibun_port`
 to the same number in Aobana's `config.json`. If another program already holds the port, the
@@ -249,6 +266,12 @@ add-on says so when Anki starts and in Settings.
 - `Req. Image & Audio` (off by default) picks only a sentence that has both a screenshot and
   audio, in the fallback too. When none has both, the note is left as it is and the summary
   counts it.
+- `Audiobooks` (off by default) searches Nadeshiko's audiobooks too. Off, the search asks only
+  for the categories ticked, so no audiobook sentence is picked.
+- Only the Japanese text is searched: a query never matches a sentence's English or Spanish
+  translation.
+- A run's summary ends with the month's quota as Nadeshiko last reported it, for example
+  `Nadeshiko quota: 120 of 10,000 used this month.` Reading it costs no request.
 
 ## How Immersion Kit is used
 
@@ -278,7 +301,8 @@ add-on says so when Anki starts and in Settings.
 | `tools.py` | the run dialog, the Settings dialog, the three batches and the six hotkeys |
 | `aobana_api.py` | the Aobana client: start/stop, search, context, locate, sentence rendering |
 | `discovery.py` | finds the installed Aobana program and its Python (no Qt) |
-| `known_server.py` | answers Aobana's known-words import on 127.0.0.1:5020 while Anki is open: your decks, read-only |
+| `audio_volume.py` | makes an mp3 or an Ogg file quieter without decoding it |
+| `known_server.py` | responds to Aobana's known-words import on 127.0.0.1:5020 while Anki is open: your decks, read-only |
 | `nadeshiko_api.py` | the Nadeshiko API client |
 | `immersionkit_api.py` | the Immersion Kit client (paced to one request every 2 s), context media URLs, and its sentence rendering: bold, furigana, cleaning |
 | `anki_util.py`, `logger.py` | note/field helpers, the add-on's own log |

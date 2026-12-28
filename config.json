@@ -1,5 +1,7 @@
 {
  "default_replace": false,
+ "audio_volume": 100,
+ "note_tags": "aobana",
  "nadeshiko_api_key": "",
  "nadeshiko_base_url": "https://api.nadeshiko.co/v1",
  "nadeshiko_min_length": 27,
@@ -21,6 +23,7 @@
  "nadeshiko_cat_anime": true,
  "nadeshiko_cat_live": true,
  "nadeshiko_cat_yt": true,
+ "nadeshiko_cat_audiobook": false,
  "nadeshiko_require_media": false,
  "nadeshiko_bold": true,
  "nadeshiko_bold_tail": true,

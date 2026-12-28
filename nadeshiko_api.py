@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import math
 import random
 import re
 import time
@@ -9,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 import requests
 _DOWNLOAD_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36'
-_API_USER_AGENT = 'AobanaReibun/2.0 (+https://nadeshiko.co/docs/api)'
+_API_USER_AGENT = 'AobanaReibun/2.1 (+https://nadeshiko.co/docs/api)'
 _SORT_MODES = frozenset({'RELEVANCE', 'ASC', 'DESC', 'TIME_ASC', 'TIME_DESC', 'RANDOM'})
 _MAX_TAKE = 50
 _MEDIA_PUBLIC_ID_RE = re.compile('^[A-Za-z0-9_-]{12}$')
@@ -34,16 +35,45 @@ class SearchLimiter:
                     self._sleep(delay)
             self._last = self._clock()
 _SEARCH_LIMITER = SearchLimiter()
+_QUOTA_LOCK = threading.Lock()
+_QUOTA: Dict[str, Any] = {}
+
+def _quota_from(resp) -> Optional[Dict[str, Any]]:
+    headers = getattr(resp, 'headers', None) or {}
+    try:
+        limit = int(str(headers.get('X-Monthly-Quota-Limit', '') or '').strip())
+        used = int(str(headers.get('X-Monthly-Quota-Used', '') or '').strip())
+        reset = str(headers.get('X-Monthly-Quota-Reset', '') or '').strip()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if limit <= 0 or used < 0:
+        return None
+    return {'limit': limit, 'used': used, 'reset': reset}
+
+def _keep_quota(quota: Dict[str, Any]) -> None:
+    with _QUOTA_LOCK:
+        if not _QUOTA or quota['used'] >= _QUOTA['used']:
+            _QUOTA.clear()
+            _QUOTA.update(quota)
+
+def reset_quota() -> None:
+    with _QUOTA_LOCK:
+        _QUOTA.clear()
+
+def last_quota() -> Optional[Dict[str, Any]]:
+    with _QUOTA_LOCK:
+        return dict(_QUOTA) if _QUOTA else None
 
 def _retry_after(resp, default: float, wall_clock) -> float:
     value = str(getattr(resp, 'headers', {}).get('Retry-After', '') or '').strip()
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
     except ValueError:
         try:
-            return max(0.0, parsedate_to_datetime(value).timestamp() - wall_clock())
-        except (ValueError, TypeError, OverflowError):
+            seconds = parsedate_to_datetime(value).timestamp() - wall_clock()
+        except (ValueError, TypeError, OverflowError, OSError):
             return default
+    return max(0.0, seconds) if math.isfinite(seconds) else default
 _FATAL_STATUSES = frozenset({401, 403})
 _FATAL_CODES = frozenset({'QUOTA_EXCEEDED'})
 
@@ -100,6 +130,7 @@ class NadeshikoApiClient:
         self._sleep = sleep
         self._stop = stop
         self._wall_clock = wall_clock
+        self.quota: Optional[Dict[str, Any]] = None
         self._session = session if session is not None else requests.Session()
         self._session.headers.update({'Authorization': self._auth_header, 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': _API_USER_AGENT})
 
@@ -117,7 +148,7 @@ class NadeshikoApiClient:
             payload['cursor'] = cursor
         if include:
             payload['include'] = list(include)
-        filters: Dict[str, Any] = {}
+        filters: Dict[str, Any] = {'languages': []}
         if isinstance(min_length, int) and min_length > 0 or (isinstance(max_length, int) and max_length > 0):
             length_filter: Dict[str, int] = {}
             if isinstance(min_length, int) and min_length > 0:
@@ -147,6 +178,10 @@ class NadeshikoApiClient:
             self._check_stop()
             resp = self._session.post(url, data=body, timeout=timeout)
             if resp.status_code == 200:
+                quota = _quota_from(resp)
+                if quota:
+                    self.quota = quota
+                    _keep_quota(quota)
                 return resp.json() or {}
             code = _error_code(resp.text)
             if resp.status_code == 429 and code != 'QUOTA_EXCEEDED' and (rate_retries < _RATE_LIMIT_RETRIES):
@@ -161,7 +196,7 @@ class NadeshikoApiClient:
 
     def _check_stop(self) -> None:
         if self._stop is not None and self._stop.is_set():
-            raise NadeshikoCancelled('Cancelled.')
+            raise NadeshikoCancelled('Canceled.')
 
     def _pause(self, seconds: float) -> None:
         if self._stop is not None:
@@ -174,6 +209,8 @@ class NadeshikoApiClient:
         first: Dict[str, Any] = {}
         segments: List[Dict[str, Any]] = []
         cursor: Optional[str] = kwargs.pop('cursor', None)
+        if kwargs.get('sort_mode') == 'RANDOM' and (not (isinstance(kwargs.get('seed'), int) and (not isinstance(kwargs.get('seed'), bool)) and (kwargs['seed'] >= 0))):
+            kwargs['seed'] = random.randrange(2 ** 31)
         for _ in range(max(1, int(max_pages))):
             data = self.search(cursor=cursor, **kwargs)
             if not first:

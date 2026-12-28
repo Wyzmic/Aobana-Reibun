@@ -6,8 +6,10 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 import requests
+from .aobana_api import _hira
 DEFAULT_BASE_URL = 'https://apiv2.immersionkit.com'
-_API_USER_AGENT = 'AobanaReibun/2.0 (+https://www.immersionkit.com)'
+MEDIA_BASE_URL = 'https://immersionkit.s3.bhs.io.cloud.ovh.net/media'
+_API_USER_AGENT = 'AobanaReibun/2.1 (+https://www.immersionkit.com)'
 PACE_S = 2.0
 RATE_LIMIT_WAIT_S = 10.0
 RATE_LIMIT_RETRIES = 3
@@ -68,11 +70,11 @@ class ImmersionKitClient:
                 try:
                     return resp.json()
                 except ValueError as exc:
-                    raise ImmersionKitError('Immersion Kit sent an unreadable answer') from exc
+                    raise ImmersionKitError('Immersion Kit sent an unreadable response') from exc
             if resp.status_code == 429:
                 if attempt < RATE_LIMIT_RETRIES:
                     if self._sleep(RATE_LIMIT_WAIT_S):
-                        raise ImmersionKitError('Immersion Kit search cancelled.')
+                        raise ImmersionKitError('Immersion Kit search canceled.')
                     continue
                 raise ImmersionKitError('Immersion Kit is rate-limiting; wait a minute and run again.', fatal=True)
             raise ImmersionKitError('Immersion Kit: HTTP %d' % resp.status_code)
@@ -133,9 +135,6 @@ _TAG_RE = re.compile('<[^>]+>')
 _RT_RE = re.compile('<rt>.*?</rt>', re.DOTALL)
 _TRIM = ' \t\r\n\u3000'
 SUBS_STR_REPLACEMENTS = [('>>', ' '), ('?\u3000', '？'), ('? ', '？'), ('?', '？'), ('？\u3000', '？'), ('？ ', '？'), ('!\u3000', '！'), ('! ', '！'), ('!', '！'), ('！\u3000', '！'), ('！ ', '！'), ('｡', '。'), ('。\u3000', '。'), ('。 ', '。'), (' 。', '。'), ('､', '、'), ('、 ', '、'), (' 、', '、'), ('……', '…'), ('...', '…'), ('････', '…'), ('･･･', '…'), ('･･', '：'), ('…\u3000', '…'), ('… ', '…'), (' …', '…'), ('\u3000…', '…'), ('➡\u3000', '――'), ('➡ ', '――'), ('➡', '――'), ('➨\u3000', '――'), ('➨ ', '――'), ('➨', '――'), (' ―', '――'), ('\u3000―', '――'), (' —', '――'), ('\u3000—', '――'), ('｢', '「'), ('｣', '」'), ('「\u3000', '「'), (' 「', '「'), ('」\u3000', '」'), ('」 ', '」'), ('\u3000(', '('), (' ( ', '('), ('( ', '('), ('(\u3000', '('), (' )', ')'), ('\u3000)', ')'), ('[', '（'), (']', '）'), ('<', '＜'), ('>', '＞'), ('＞ ', '＞'), ('＞\u3000', '＞'), ('＜ ', '＜'), ('＜\u3000', '＜'), ('）\u3000', '）'), ('） ', '）'), ('\u3000（', '（'), (' （', '（'), ('~ ', '~'), (' ~', '~'), ('〜', '～'), (' : ', '：'), (':', '：'), (' ･ ', '･'), (' ･', '･'), ('･ ', '･'), ('･', '・'), (' ・', '・'), ('・ ', '・'), ('"', '”'), ('→', ''), ('◻', ''), ('☏', '☎')]
-
-def _hira(text: str) -> str:
-    return ''.join((chr(ord(c) - 96) if 'ァ' <= c <= 'ヶ' else c for c in text))
 
 def _cleaned_chars(sentence: str) -> List[str]:
     out = list(sentence)
@@ -259,7 +258,7 @@ def markup(chars: List[str], spans: Dict[int, Tuple[int, str]], bolds: set) -> s
         if i in spans:
             end, reading = spans[i]
             base = _escape(''.join(chars[i:end]), quote=False)
-            units.append(('<ruby>%s<rt>%s</rt></ruby>' % (base, reading), any((k in bolds for k in range(i, end)))))
+            units.append(('<ruby>%s<rt>%s</rt></ruby>' % (base, _escape(reading, quote=False)), any((k in bolds for k in range(i, end)))))
             i = end
             continue
         if chars[i]:
@@ -294,13 +293,15 @@ def length(example: Dict[str, Any]) -> int:
 def category_of(example: Dict[str, Any]) -> str:
     return str(example.get('id', '') or '').split('_', 1)[0]
 
-def media_url(example: Dict[str, Any], item: Dict[str, Any], kind: str) -> str:
+def media_url(example: Dict[str, Any], item: Dict[str, Any], kind: str, title: str='') -> str:
     name = str(item.get(kind, '') or '').strip()
     if not name or name.startswith(('http://', 'https://')):
         return name
     base = str(example.get(kind, '') or '').strip()
     if '/' not in base:
-        return ''
+        if not title:
+            return ''
+        return '/'.join((MEDIA_BASE_URL, category_of(example), quote(title), 'media', quote(name)))
     return base.rsplit('/', 1)[0] + '/' + quote(name)
 
 def media_name(example: Dict[str, Any], kind: str) -> str:

@@ -8,20 +8,22 @@ import types
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 import re
+import unicodedata
 from html import escape as _html_escape, unescape as _html_unescape
 from aqt.qt import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox, QPushButton, QCheckBox, QSpinBox
 from aqt.qt import QDialogButtonBox, QFormLayout, QFrame, QScrollArea, QWidget
 from aqt.qt import QButtonGroup, QGridLayout, QTabBar, QGroupBox, QRadioButton, QSizePolicy, QStackedWidget
-from aqt.qt import QFileDialog, QKeySequence, QKeySequenceEdit, QTabWidget, Qt
+from aqt.qt import QFileDialog, QKeySequence, QKeySequenceEdit, QSlider, QTabWidget, Qt
 from aqt.qt import qconnect
 from aqt import mw
 from aqt.utils import openLink, showInfo, showWarning
 from .logger import get_logger, user_files_dir
 from .anki_util import MENU_NAME, get_selected_note_ids, get_deck_note_ids, add_image_to_note, ensure_media_filename_safe, get_field_value, add_audio_to_note
-from .nadeshiko_api import NadeshikoApiClient, NadeshikoApiError, NadeshikoCancelled
+from .nadeshiko_api import NadeshikoApiClient, NadeshikoApiError, NadeshikoCancelled, last_quota, reset_quota
+from . import audio_volume
 from . import immersionkit_api as ik
 from .immersionkit_api import ImmersionKitClient, ImmersionKitError
-from .aobana_api import AobanaBusy, AobanaClient, AobanaError, AobanaNoAnswer, DEFAULT_BASE_URL, NO_ANSWER_MESSAGE, IPlusOneRefused, NoKnownWords, ReadingUnfit, own_port_url, render_sentence, context_wrap, field_plain, held_sentences, sentence_key, sentence_window, split_field_lines, split_sounds, strip_context, plain_text, reading_query, reading_unreadable, card_word, reads_as, strip_book_number, strip_speaker_tags, tag_sentence, untag_sentence
+from .aobana_api import AobanaBusy, AobanaClient, AobanaError, AobanaNoAnswer, DEFAULT_BASE_URL, NO_ANSWER_MESSAGE, TITLES_GONE, TITLE_MEDIA, IPlusOneRefused, NoKnownWords, ReadingUnfit, own_port_url, render_sentence, context_wrap, field_plain, held_sentences, sentence_key, locate_sentence, sentence_window, split_field_lines, split_sounds, strip_context, plain_text, reading_query, reading_unreadable, card_word, reads_as, strip_book_number, strip_speaker_tags, tag_sentence, title_label, untag_sentence
 _NADE_SELECTION_CHOICES = [('Random from pool', 'random'), ('Longest', 'longest'), ('Shortest', 'smallest'), ('Median', 'median'), ('Best match (no variety)', 'none'), ('Random across corpus', 'corpus_random')]
 _SUBS_SELECTION_CHOICES = [('Random from pool', 'random'), ('Longest', 'longest'), ('Shortest', 'smallest'), ('Median', 'median'), ('Best match (no variety)', 'none'), ('Random across all matches', 'corpus_random')]
 _FALLBACK_SWITCH_OF = {key: prefix + '_fallback_enabled' for prefix in ('nadeshiko', 'subs', 'immersionkit') for key in (prefix + '_fallback_pool_size', prefix + '_fallback_min_length', prefix + '_fallback_max_length', prefix + '_fallback_selection') if key != 'immersionkit_fallback_pool_size'}
@@ -216,46 +218,167 @@ _NADE_NO_KEY = 'Nadeshiko needs an API key: paste it in Tools → Aobana Reibun 
 _NADE_BOLD_TAIL_TIP = "With Bold: a verb's or adjective's ending is bold with it, 食べました, not only 食べ.\nThe particles after it never are."
 _APPEND_TIP = "Adds %s sentence under the ones the card has, never one it already has,\nwith the options of that tab's last run. If none found does not run."
 _CHAIN_TIP = "The other sources to search, in order, for the notes this one found nothing for,\neach writing to the fields on its own tab of the Run dialog. The Run dialog's\nIf none found row starts from this, and the hotkey follows it, until a run there\nsaves its own choice."
-_EVERY_TITLE = '(everything)'
 
-def _pick_title(parent, titles: List[str], current: str) -> Optional[str]:
-    from aqt.qt import QListWidget
+def _limit_titles(value: Any) -> List[str]:
+    names = value if isinstance(value, list) else [value]
+    return list(dict.fromkeys((str(name).strip() for name in names if name is not None and str(name).strip())))
+
+def _titles_in(names: List[str], titles: List[str]) -> tuple:
+    bare = lambda title: title.partition('::')[2] if title.partition('::')[0] in TITLE_MEDIA else title
+    found, gone = ([], [])
+    for name in names:
+        same = [name] if name in titles else [title for title in titles if name == bare(title) or title == bare(name)]
+        (found if same else gone).extend(same or [name])
+    return (list(dict.fromkeys(found)), gone)
+
+def _titles_shown(titles: List[str], most: int=6) -> str:
+    shown = ', '.join((title_label(title) for title in titles[:most]))
+    return shown if len(titles) <= most else '%s and %d more' % (shown, len(titles) - most)
+
+class _FilterLine(QLineEdit):
+
+    def __init__(self, parent=None, to_list=None) -> None:
+        super().__init__(parent)
+        self._to_list = to_list
+
+    def keyPressEvent(self, event) -> None:
+        if self._to_list is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Down):
+            event.accept()
+            self._to_list()
+        else:
+            super().keyPressEvent(event)
+
+def _titles_outside(diagnostics: List[Dict[str, Any]]) -> List[str]:
+    return list(dict.fromkeys((str(name) for one in diagnostics if isinstance(one.get('outside_media'), list) for name in one['outside_media'])))
+
+def _pick_titles(parent, titles: List[str], current: List[str]) -> Optional[List[str]]:
+    from aqt.qt import QListWidget, QListWidgetItem
     dialog = QDialog(parent)
     dialog.setWindowTitle('Limit to title')
-    dialog.setMinimumWidth(420)
-    dialog.setMinimumHeight(480)
+    dialog.setMinimumWidth(460)
+    dialog.setMinimumHeight(520)
     layout = QVBoxLayout(dialog)
-    if current and current not in titles:
-        warning = QLabel('“%s” is not a title in Aobana, so a search limited to it finds nothing. Choose another one.' % current, dialog)
+    current, gone = _titles_in(current, titles)
+    if gone:
+        warning = QLabel('"%s" is not a title in Aobana, so a search limited to it finds nothing. Untick it, or pick others.' % title_label(gone[0]) if len(gone) == 1 else '%d titles are not in Aobana, so a search limited to them finds nothing. Untick them, or pick others: %s.' % (len(gone), _titles_shown(gone)), dialog)
         warning.setWordWrap(True)
         layout.addWidget(warning)
-    search = QLineEdit(dialog)
+    top = QHBoxLayout()
+    picked = QLabel('', dialog)
+    picked.setWordWrap(True)
+    clear = QPushButton('Clear', dialog)
+    clear.setToolTip('Untick every title, to search everything')
+    clear.setAutoDefault(False)
+    top.addWidget(picked, 1)
+    top.addWidget(clear, 0, Qt.AlignmentFlag.AlignTop)
+    layout.addLayout(top)
+    listing = QListWidget(dialog)
+
+    def to_list() -> None:
+        row = next((row for row in range(listing.count()) if not listing.item(row).isHidden()), None)
+        if row is not None:
+            listing.setCurrentRow(row)
+            listing.setFocus()
+    search = _FilterLine(dialog, to_list)
     search.setPlaceholderText('Type to filter')
     layout.addWidget(search)
-    listing = QListWidget(dialog)
-    listing.addItems([_EVERY_TITLE] + list(titles))
+    first = gone + [name for name in titles if name in set(current)]
+    for name in first + [name for name in titles if name not in set(current)]:
+        item = QListWidgetItem(title_label(name) + (' (not in Aobana)' if name in gone else ''))
+        item.setData(Qt.ItemDataRole.UserRole, name)
+        item.setCheckState(Qt.CheckState.Checked if name in first else Qt.CheckState.Unchecked)
+        listing.addItem(item)
     layout.addWidget(listing)
-    start = titles.index(current) + 1 if current in titles else 0
-    listing.setCurrentRow(start)
+
+    def ticked() -> List[str]:
+        items = [listing.item(row) for row in range(listing.count())]
+        return [str(item.data(Qt.ItemDataRole.UserRole)) for item in items if item.checkState() == Qt.CheckState.Checked]
+
+    def show_ticked(_item=None) -> None:
+        names = ticked()
+        picked.setText('%d picked: %s' % (len(names), _titles_shown(names)) if names else 'None picked: everything is searched.')
+        picked.setToolTip('\n'.join(map(title_label, names)))
+        clear.setEnabled(bool(names))
+    pressed: Dict[str, Any] = {}
+
+    def press(item) -> None:
+        pressed['state'] = item.checkState()
+
+    def click(item) -> None:
+        if item.checkState() == pressed.get('state'):
+            item.setCheckState(Qt.CheckState.Unchecked if item.checkState() == Qt.CheckState.Checked else Qt.CheckState.Checked)
+
+    def clear_all(_checked=False) -> None:
+        for row in range(listing.count()):
+            listing.item(row).setCheckState(Qt.CheckState.Unchecked)
 
     def filter_titles(text: str) -> None:
         needle = text.strip().casefold()
         for row in range(listing.count()):
             item = listing.item(row)
-            item.setHidden(row > 0 and bool(needle) and (needle not in item.text().casefold()))
+            item.setHidden(bool(needle) and needle not in item.text().casefold())
+    qconnect(listing.itemPressed, press)
+    qconnect(listing.itemClicked, click)
+    qconnect(listing.itemChanged, show_ticked)
+    qconnect(clear.clicked, clear_all)
     qconnect(search.textChanged, filter_titles)
+    show_ticked()
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     qconnect(buttons.accepted, dialog.accept)
     qconnect(buttons.rejected, dialog.reject)
-    qconnect(listing.itemDoubleClicked, lambda _item: dialog.accept())
     layout.addWidget(buttons)
     search.setFocus()
-    if not dialog.exec():
-        return None
-    item = listing.currentItem()
-    if item is None or item.isHidden():
-        return None
-    return '' if listing.row(item) == 0 else item.text()
+    return ticked() if dialog.exec() else None
+
+class _TitlesLabel(QLabel):
+
+    def __init__(self, value: Any='', parent=None) -> None:
+        super().__init__('', parent)
+        self.titles: List[str] = []
+        self.changed = None
+        self.tip = ''
+        self.setWordWrap(True)
+        self.show_titles(value)
+
+    def show_titles(self, value: Any) -> None:
+        self.titles = _limit_titles(value)
+        self.setText(_titles_shown(self.titles) if self.titles else 'Everything is searched')
+        self.setToolTip('\n'.join(map(title_label, self.titles)) or self.tip)
+        if self.changed is not None:
+            self.changed()
+
+    def value(self) -> Any:
+        return self.titles[0] if len(self.titles) == 1 else list(self.titles) or ''
+
+class _VolumeSlider(QWidget):
+
+    def __init__(self, value: Any, parent=None) -> None:
+        super().__init__(parent)
+        self._steps = sorted(audio_volume.STEPS)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.slider = _FocusWheelSlider(Qt.Orientation.Horizontal, self)
+        self.slider.setRange(0, len(self._steps) - 1)
+        self.slider.setPageStep(1)
+        self.slider.setTickInterval(1)
+        self.slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider.setMinimumWidth(160)
+        self.percent = QLabel('', self)
+        layout.addWidget(self.slider)
+        layout.addWidget(self.percent)
+        layout.addStretch(1)
+        qconnect(self.slider.valueChanged, lambda _value: self._show())
+        self.setValue(value)
+        self._show()
+
+    def _show(self) -> None:
+        self.percent.setText('%d%%' % self.value())
+
+    def value(self) -> int:
+        return self._steps[self.slider.value()]
+
+    def setValue(self, value: Any) -> None:
+        self.slider.setValue(self._steps.index(audio_volume.step(value)))
 
 class _UrlLabel(QLabel):
 
@@ -279,16 +402,28 @@ class _FocusWheelCombo(QComboBox):
         else:
             event.ignore()
 
+class _FocusWheelSlider(QSlider):
+
+    def __init__(self, orientation, parent=None) -> None:
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
 class SettingsDialog(QDialog):
-    _TAB_ORDER = [('General', [('Run dialog', ['default_replace', 'subs_reading_field']), ('Reviewer hotkeys: Replace', ['reviewer_hotkey_subs', 'reviewer_hotkey_nadeshiko', 'reviewer_hotkey_immersionkit']), ('Reviewer hotkeys: Append', ['reviewer_hotkey_subs_append', 'reviewer_hotkey_nadeshiko_append', 'reviewer_hotkey_immersionkit_append'])]), ('Aobana', [('Server', ['subs_base_url', 'subs_project_dir', 'subs_python', 'subs_autostart', 'subs_terminal']), ('Search', ['subs_cat_subs', 'subs_cat_epub', 'subs_cat_manga', 'subs_cat_audio', 'subs_cat_custom', 'subs_require_audio', 'subs_iplusone', 'subs_folder', 'subs_min_length', 'subs_max_length', 'subs_pool_size', 'subs_sentence_selection']), ('Fallback', ['subs_fallback_enabled', 'subs_fallback_pool_size', 'subs_fallback_min_length', 'subs_fallback_max_length', 'subs_fallback_selection', 'subs_if_none_found']), ('Fields && output', ['subs_furigana', 'subs_bold', 'subs_strip_names', 'subs_strip_book_numbers', 'subs_multi_count', 'subs_no_repeats', 'subs_context', 'subs_context_before', 'subs_context_after', 'subs_context_audio', 'subs_sentence_field', 'subs_source_field', 'subs_image_field', 'subs_audio_field']), ('Known words for Aobana', ['known_words_server', 'known_words_port'])]), ('Nadeshiko', [('Account', ['nadeshiko_api_key', 'nadeshiko_base_url']), ('Search', ['nadeshiko_cat_anime', 'nadeshiko_cat_live', 'nadeshiko_cat_yt', 'nadeshiko_require_media', 'nadeshiko_min_length', 'nadeshiko_max_length', 'nadeshiko_pool_size', 'nadeshiko_sentence_selection', 'nadeshiko_reading_pages']), ('Fallback', ['nadeshiko_fallback_enabled', 'nadeshiko_fallback_pool_size', 'nadeshiko_fallback_min_length', 'nadeshiko_fallback_max_length', 'nadeshiko_fallback_selection', 'nadeshiko_if_none_found']), ('Fields && output', ['nadeshiko_bold', 'nadeshiko_bold_tail', 'nadeshiko_furigana', 'nadeshiko_sentence_en_lang', 'nadeshiko_sentence_field', 'nadeshiko_image_field', 'nadeshiko_audio_field', 'nadeshiko_sentence_en_field'])]), ('Immersion Kit', [('Search', ['immersionkit_cat_anime', 'immersionkit_cat_drama', 'immersionkit_cat_games', 'immersionkit_require_image', 'immersionkit_min_length', 'immersionkit_max_length', 'immersionkit_per_title', 'immersionkit_sentence_selection']), ('Fallback', ['immersionkit_fallback_enabled', 'immersionkit_fallback_min_length', 'immersionkit_fallback_max_length', 'immersionkit_fallback_selection', 'immersionkit_if_none_found']), ('Fields && output', ['immersionkit_furigana', 'immersionkit_bold', 'immersionkit_strip_names', 'immersionkit_context', 'immersionkit_context_before', 'immersionkit_context_after', 'immersionkit_context_images', 'immersionkit_context_audio', 'immersionkit_sentence_field', 'immersionkit_image_field', 'immersionkit_audio_field', 'immersionkit_translation_field', 'immersionkit_source_field'])])]
-    _LABELS = {'default_replace': 'If filled: Replace by default (all sources)', 'nadeshiko_api_key': 'Nadeshiko API key', 'nadeshiko_base_url': 'Nadeshiko base URL', 'nadeshiko_min_length': 'Minimum sentence length', 'nadeshiko_max_length': 'Maximum sentence length', 'nadeshiko_pool_size': 'Candidate pool size', 'nadeshiko_sentence_selection': 'Sentence selection', 'nadeshiko_reading_pages': 'Requests per note for a reading (4 recommended)', 'nadeshiko_fallback_enabled': 'Search again with the fallback settings', 'nadeshiko_fallback_pool_size': 'Fallback pool size', 'nadeshiko_fallback_min_length': 'Fallback minimum length', 'nadeshiko_fallback_max_length': 'Fallback maximum length', 'nadeshiko_fallback_selection': 'Fallback selection', 'nadeshiko_sentence_field': 'Default sentence field', 'nadeshiko_image_field': 'Default image field', 'nadeshiko_audio_field': 'Default sentence audio field', 'nadeshiko_sentence_en_field': 'Default translation field', 'nadeshiko_sentence_en_lang': 'Translation language', 'nadeshiko_cat_anime': 'Category: Anime', 'nadeshiko_cat_live': 'Category: Live Action', 'nadeshiko_cat_yt': 'Category: YouTube', 'nadeshiko_require_media': 'Require Image & Audio', 'subs_require_audio': 'Require Audio', 'subs_iplusone': 'i+1 sentences only', 'nadeshiko_bold': 'Bold the target word', 'nadeshiko_bold_tail': "Bold the word's ending too", 'nadeshiko_furigana': 'Furigana', 'subs_base_url': 'Aobana URL', 'subs_project_dir': 'Aobana folder', 'subs_python': 'Python command', 'subs_autostart': 'Start Aobana automatically', 'subs_terminal': 'Aobana terminal window', 'subs_min_length': 'Minimum sentence length', 'subs_max_length': 'Maximum sentence length', 'subs_pool_size': 'Candidate pool size', 'subs_sentence_selection': 'Sentence selection', 'subs_fallback_pool_size': 'Fallback pool size', 'subs_fallback_min_length': 'Fallback minimum length', 'subs_fallback_max_length': 'Fallback maximum length', 'subs_fallback_selection': 'Fallback selection', 'subs_cat_subs': 'Subtitles corpus', 'subs_cat_epub': 'Books corpus', 'subs_cat_manga': 'Manga corpus', 'subs_cat_audio': 'Audiobooks corpus', 'subs_cat_custom': 'Custom corpus', 'subs_fallback_enabled': 'Search again with the fallback settings', 'subs_image_field': 'Default image field (Manga page)', 'subs_audio_field': 'Default audio field', 'subs_reading_field': 'Default reading field (all sources)', 'subs_furigana': 'Furigana', 'subs_strip_names': 'No （names）: strip speaker tags from subtitle lines', 'subs_strip_book_numbers': 'No leading note numbers in book sentences', 'subs_multi_count': 'Sentences per note (1-100)', 'subs_bold': 'Bold the target word', 'subs_folder': 'Limit to title', 'subs_sentence_field': 'Default sentence field', 'subs_source_field': 'Default source field', 'subs_no_repeats': 'No repeats within a run', 'subs_context': 'Include context', 'subs_context_before': 'Context lines before', 'subs_context_after': 'Context lines after', 'subs_context_audio': "Context lines' audio", 'known_words_server': 'Let Aobana read my decks for known words', 'known_words_port': 'Port for Aobana', 'reviewer_hotkey_subs': 'Reviewer hotkey: Aobana, Replace', 'reviewer_hotkey_nadeshiko': 'Reviewer hotkey: Nadeshiko, Replace', 'reviewer_hotkey_immersionkit': 'Reviewer hotkey: Immersion Kit, Replace', 'reviewer_hotkey_subs_append': 'Reviewer hotkey: Aobana, Append', 'reviewer_hotkey_nadeshiko_append': 'Reviewer hotkey: Nadeshiko, Append', 'reviewer_hotkey_immersionkit_append': 'Reviewer hotkey: Immersion Kit, Append', 'immersionkit_cat_anime': 'Category: Anime', 'immersionkit_cat_drama': 'Category: Drama', 'immersionkit_cat_games': 'Category: Games', 'immersionkit_require_image': 'Require an image', 'immersionkit_min_length': 'Minimum sentence length', 'immersionkit_max_length': 'Maximum sentence length', 'immersionkit_per_title': 'Examples per title', 'immersionkit_sentence_selection': 'Sentence selection', 'immersionkit_fallback_enabled': 'Pick again with the fallback settings', 'immersionkit_fallback_min_length': 'Fallback minimum length', 'immersionkit_fallback_max_length': 'Fallback maximum length', 'immersionkit_fallback_selection': 'Fallback selection', 'immersionkit_sentence_field': 'Default sentence field', 'immersionkit_image_field': 'Default image field', 'immersionkit_audio_field': 'Default sentence audio field', 'immersionkit_translation_field': 'Default translation field', 'immersionkit_source_field': 'Default source field', 'immersionkit_furigana': 'Furigana', 'immersionkit_bold': 'Bold the target word', 'immersionkit_strip_names': 'No (names): strip speaker tags', 'immersionkit_context': 'Include context', 'immersionkit_context_before': 'Context lines before', 'immersionkit_context_after': 'Context lines after', 'immersionkit_context_images': "Context lines' images", 'immersionkit_context_audio': "Context lines' audio", 'subs_if_none_found': 'If none found, then try', 'nadeshiko_if_none_found': 'If none found, then try', 'immersionkit_if_none_found': 'If none found, then try'}
+    _TAB_ORDER = [('General', [('Run dialog', ['default_replace', 'subs_reading_field']), ('Written to notes (all sources)', ['audio_volume', 'note_tags']), ('Reviewer hotkeys: Replace', ['reviewer_hotkey_subs', 'reviewer_hotkey_nadeshiko', 'reviewer_hotkey_immersionkit']), ('Reviewer hotkeys: Append', ['reviewer_hotkey_subs_append', 'reviewer_hotkey_nadeshiko_append', 'reviewer_hotkey_immersionkit_append'])]), ('Aobana', [('Server', ['subs_base_url', 'subs_project_dir', 'subs_python', 'subs_autostart', 'subs_terminal']), ('Search', ['subs_cat_subs', 'subs_cat_epub', 'subs_cat_manga', 'subs_cat_audio', 'subs_cat_custom', 'subs_require_audio', 'subs_iplusone', 'subs_folder', 'subs_min_length', 'subs_max_length', 'subs_pool_size', 'subs_sentence_selection']), ('Fallback', ['subs_fallback_enabled', 'subs_fallback_pool_size', 'subs_fallback_min_length', 'subs_fallback_max_length', 'subs_fallback_selection', 'subs_if_none_found']), ('Fields && output', ['subs_furigana', 'subs_bold', 'subs_strip_names', 'subs_strip_book_numbers', 'subs_multi_count', 'subs_no_repeats', 'subs_context', 'subs_context_before', 'subs_context_after', 'subs_context_audio', 'subs_sentence_field', 'subs_source_field', 'subs_image_field', 'subs_audio_field']), ('Known words for Aobana', ['known_words_server', 'known_words_port'])]), ('Nadeshiko', [('Account', ['nadeshiko_api_key', 'nadeshiko_base_url']), ('Search', ['nadeshiko_cat_anime', 'nadeshiko_cat_live', 'nadeshiko_cat_yt', 'nadeshiko_cat_audiobook', 'nadeshiko_require_media', 'nadeshiko_min_length', 'nadeshiko_max_length', 'nadeshiko_pool_size', 'nadeshiko_sentence_selection', 'nadeshiko_reading_pages']), ('Fallback', ['nadeshiko_fallback_enabled', 'nadeshiko_fallback_pool_size', 'nadeshiko_fallback_min_length', 'nadeshiko_fallback_max_length', 'nadeshiko_fallback_selection', 'nadeshiko_if_none_found']), ('Fields && output', ['nadeshiko_bold', 'nadeshiko_bold_tail', 'nadeshiko_furigana', 'nadeshiko_sentence_en_lang', 'nadeshiko_sentence_field', 'nadeshiko_image_field', 'nadeshiko_audio_field', 'nadeshiko_sentence_en_field'])]), ('Immersion Kit', [('Search', ['immersionkit_cat_anime', 'immersionkit_cat_drama', 'immersionkit_cat_games', 'immersionkit_require_image', 'immersionkit_min_length', 'immersionkit_max_length', 'immersionkit_per_title', 'immersionkit_sentence_selection']), ('Fallback', ['immersionkit_fallback_enabled', 'immersionkit_fallback_min_length', 'immersionkit_fallback_max_length', 'immersionkit_fallback_selection', 'immersionkit_if_none_found']), ('Fields && output', ['immersionkit_furigana', 'immersionkit_bold', 'immersionkit_strip_names', 'immersionkit_context', 'immersionkit_context_before', 'immersionkit_context_after', 'immersionkit_context_images', 'immersionkit_context_audio', 'immersionkit_sentence_field', 'immersionkit_image_field', 'immersionkit_audio_field', 'immersionkit_translation_field', 'immersionkit_source_field'])])]
+    _LABELS = {'default_replace': 'If filled: Replace by default (all sources)', 'audio_volume': 'Audio volume', 'note_tags': 'Tags for filled notes', 'nadeshiko_api_key': 'Nadeshiko API key', 'nadeshiko_base_url': 'Nadeshiko base URL', 'nadeshiko_min_length': 'Minimum sentence length', 'nadeshiko_max_length': 'Maximum sentence length', 'nadeshiko_pool_size': 'Candidate pool size', 'nadeshiko_sentence_selection': 'Sentence selection', 'nadeshiko_reading_pages': 'Requests per note for a reading (4 recommended)', 'nadeshiko_fallback_enabled': 'Search again with the fallback settings', 'nadeshiko_fallback_pool_size': 'Fallback pool size', 'nadeshiko_fallback_min_length': 'Fallback minimum length', 'nadeshiko_fallback_max_length': 'Fallback maximum length', 'nadeshiko_fallback_selection': 'Fallback selection', 'nadeshiko_sentence_field': 'Default sentence field', 'nadeshiko_image_field': 'Default image field', 'nadeshiko_audio_field': 'Default sentence audio field', 'nadeshiko_sentence_en_field': 'Default translation field', 'nadeshiko_sentence_en_lang': 'Translation language', 'nadeshiko_cat_anime': 'Category: Anime', 'nadeshiko_cat_live': 'Category: Live Action', 'nadeshiko_cat_yt': 'Category: YouTube', 'nadeshiko_cat_audiobook': 'Category: Audiobooks', 'nadeshiko_require_media': 'Require Image & Audio', 'subs_require_audio': 'Require Audio', 'subs_iplusone': 'i+1 sentences only', 'nadeshiko_bold': 'Bold the target word', 'nadeshiko_bold_tail': "Bold the word's ending too", 'nadeshiko_furigana': 'Furigana', 'subs_base_url': 'Aobana URL', 'subs_project_dir': 'Aobana folder', 'subs_python': 'Python command', 'subs_autostart': 'Start Aobana automatically', 'subs_terminal': 'Aobana terminal window', 'subs_min_length': 'Minimum sentence length', 'subs_max_length': 'Maximum sentence length', 'subs_pool_size': 'Candidate pool size', 'subs_sentence_selection': 'Sentence selection', 'subs_fallback_pool_size': 'Fallback pool size', 'subs_fallback_min_length': 'Fallback minimum length', 'subs_fallback_max_length': 'Fallback maximum length', 'subs_fallback_selection': 'Fallback selection', 'subs_cat_subs': 'Subtitles corpus', 'subs_cat_epub': 'Books corpus', 'subs_cat_manga': 'Manga corpus', 'subs_cat_audio': 'Audiobooks corpus', 'subs_cat_custom': 'Custom corpus', 'subs_fallback_enabled': 'Search again with the fallback settings', 'subs_image_field': 'Default image field (Manga page)', 'subs_audio_field': 'Default audio field', 'subs_reading_field': 'Default reading field (all sources)', 'subs_furigana': 'Furigana', 'subs_strip_names': 'No （names）: strip speaker tags from subtitle lines', 'subs_strip_book_numbers': 'No leading note numbers in book sentences', 'subs_multi_count': 'Sentences per note (1-100)', 'subs_bold': 'Bold the target word', 'subs_folder': 'Limit to title', 'subs_sentence_field': 'Default sentence field', 'subs_source_field': 'Default source field', 'subs_no_repeats': 'No repeats within a run', 'subs_context': 'Include context', 'subs_context_before': 'Context lines before', 'subs_context_after': 'Context lines after', 'subs_context_audio': "Context lines' audio", 'known_words_server': 'Let Aobana read my decks for known words', 'known_words_port': 'Port for Aobana', 'reviewer_hotkey_subs': 'Reviewer hotkey: Aobana, Replace', 'reviewer_hotkey_nadeshiko': 'Reviewer hotkey: Nadeshiko, Replace', 'reviewer_hotkey_immersionkit': 'Reviewer hotkey: Immersion Kit, Replace', 'reviewer_hotkey_subs_append': 'Reviewer hotkey: Aobana, Append', 'reviewer_hotkey_nadeshiko_append': 'Reviewer hotkey: Nadeshiko, Append', 'reviewer_hotkey_immersionkit_append': 'Reviewer hotkey: Immersion Kit, Append', 'immersionkit_cat_anime': 'Category: Anime', 'immersionkit_cat_drama': 'Category: Drama', 'immersionkit_cat_games': 'Category: Games', 'immersionkit_require_image': 'Require an image', 'immersionkit_min_length': 'Minimum sentence length', 'immersionkit_max_length': 'Maximum sentence length', 'immersionkit_per_title': 'Examples per title', 'immersionkit_sentence_selection': 'Sentence selection', 'immersionkit_fallback_enabled': 'Pick again with the fallback settings', 'immersionkit_fallback_min_length': 'Fallback minimum length', 'immersionkit_fallback_max_length': 'Fallback maximum length', 'immersionkit_fallback_selection': 'Fallback selection', 'immersionkit_sentence_field': 'Default sentence field', 'immersionkit_image_field': 'Default image field', 'immersionkit_audio_field': 'Default sentence audio field', 'immersionkit_translation_field': 'Default translation field', 'immersionkit_source_field': 'Default source field', 'immersionkit_furigana': 'Furigana', 'immersionkit_bold': 'Bold the target word', 'immersionkit_strip_names': 'No (names): strip speaker tags', 'immersionkit_context': 'Include context', 'immersionkit_context_before': 'Context lines before', 'immersionkit_context_after': 'Context lines after', 'immersionkit_context_images': "Context lines' images", 'immersionkit_context_audio': "Context lines' audio", 'subs_if_none_found': 'If none found, then try', 'nadeshiko_if_none_found': 'If none found, then try', 'immersionkit_if_none_found': 'If none found, then try'}
     _CHOICES = {'nadeshiko_sentence_en_lang': (False, [('English', 'en'), ('Spanish', 'es')]), 'nadeshiko_sentence_selection': (False, _NADE_SELECTION_CHOICES), 'nadeshiko_fallback_selection': (False, _NADE_SELECTION_CHOICES), 'subs_terminal': (False, [('Show it', 'visible'), ('Start minimized', 'minimized'), ('Never show it', 'hidden')]), 'subs_sentence_selection': (False, _SUBS_SELECTION_CHOICES), 'subs_fallback_selection': (False, _SUBS_SELECTION_CHOICES), 'immersionkit_sentence_selection': (False, _IK_SELECTION_CHOICES), 'subs_if_none_found': (False, _chain_choices(_PROVIDER_SUBS)), 'nadeshiko_if_none_found': (False, _chain_choices(_PROVIDER_NADESHIKO)), 'immersionkit_if_none_found': (False, _chain_choices(_PROVIDER_IMMERSIONKIT)), 'immersionkit_fallback_selection': (False, _IK_SELECTION_CHOICES)}
     _SPIN_RANGES = {'nadeshiko_min_length': (0, 5000, ''), 'nadeshiko_max_length': (0, 5000, 'No maximum'), 'nadeshiko_pool_size': (1, 50, ''), 'nadeshiko_fallback_pool_size': (1, 50, ''), 'nadeshiko_reading_pages': (1, 20, ''), 'nadeshiko_fallback_min_length': (0, 5000, ''), 'nadeshiko_fallback_max_length': (0, 5000, 'No maximum'), 'subs_multi_count': (1, 100, ''), 'subs_min_length': (0, 5000, ''), 'subs_max_length': (0, 5000, 'No maximum'), 'subs_pool_size': (1, _SUBS_MAX_TAKE, ''), 'subs_fallback_pool_size': (1, _SUBS_MAX_TAKE, ''), 'subs_fallback_min_length': (0, 5000, ''), 'subs_fallback_max_length': (0, 5000, 'No maximum'), 'subs_context_before': (0, _SUBS_CONTEXT_CAP, ''), 'subs_context_after': (0, _SUBS_CONTEXT_CAP, ''), 'immersionkit_min_length': (0, 5000, ''), 'immersionkit_max_length': (0, 5000, 'No maximum'), 'immersionkit_per_title': (5, 50, ''), 'immersionkit_fallback_min_length': (0, 5000, ''), 'immersionkit_fallback_max_length': (0, 5000, 'No maximum'), 'immersionkit_context_before': (0, ik.CONTEXT_CAP, ''), 'immersionkit_context_after': (0, ik.CONTEXT_CAP, ''), 'known_words_port': (1024, 65535, '')}
     _HOTKEY_KEYS = {'reviewer_hotkey_subs', 'reviewer_hotkey_nadeshiko', 'reviewer_hotkey_immersionkit', 'reviewer_hotkey_subs_append', 'reviewer_hotkey_nadeshiko_append', 'reviewer_hotkey_immersionkit_append'}
-    _PLACEHOLDERS = {'nadeshiko_api_key': 'Paste Nadeshiko API key', 'nadeshiko_base_url': 'https://api.nadeshiko.co/v1', 'nadeshiko_sentence_field': 'Blank = choose in Run dialog', 'nadeshiko_image_field': 'Blank = choose in Run dialog', 'nadeshiko_audio_field': 'Blank = choose in Run dialog', 'nadeshiko_sentence_en_field': 'Blank = choose in Run dialog', 'subs_base_url': 'http://127.0.0.1:5010', 'subs_project_dir': 'Blank = the installed Aobana (2.0 or later)', 'subs_python': 'python', 'subs_folder': 'Blank = search everything', 'subs_sentence_field': 'Blank = choose in Run dialog', 'subs_source_field': 'Blank = choose in Run dialog', 'subs_image_field': 'Blank = choose in Run dialog', 'subs_audio_field': 'Blank = choose in Run dialog', 'subs_reading_field': 'Blank = choose in Run dialog', 'reviewer_hotkey_subs': 'Ctrl+Shift+W', 'reviewer_hotkey_nadeshiko': 'Ctrl+Shift+O', 'reviewer_hotkey_immersionkit': 'Ctrl+Shift+K', 'reviewer_hotkey_subs_append': 'Ctrl+Alt+W', 'reviewer_hotkey_nadeshiko_append': 'Ctrl+Alt+O', 'reviewer_hotkey_immersionkit_append': 'Ctrl+Alt+K', 'immersionkit_sentence_field': 'Blank = choose in Run dialog', 'immersionkit_image_field': 'Blank = choose in Run dialog', 'immersionkit_audio_field': 'Blank = choose in Run dialog', 'immersionkit_translation_field': 'Blank = choose in Run dialog', 'immersionkit_source_field': 'Blank = choose in Run dialog'}
-    _TOOLTIPS = {'reviewer_hotkey_subs_append': _APPEND_TIP % 'an Aobana', 'reviewer_hotkey_nadeshiko_append': _APPEND_TIP % 'a Nadeshiko', 'reviewer_hotkey_immersionkit_append': _APPEND_TIP % 'an Immersion Kit', 'subs_base_url': 'The add-on starts its own Aobana on this port for each run,\nso your Aobana app keeps its own port. If another program uses it,\nthe add-on moves to the next free port and shows it here.', 'nadeshiko_sentence_en_field': "The sentence's translation, from Nadeshiko, goes into this field.\nThe Run dialog can choose another field, or (none), each run.", 'nadeshiko_fallback_enabled': 'When the main search finds no sentence, search once more with the\nfallback settings below. Untick to leave the note as it is instead.\nEach fallback is a second request, counted against the monthly quota.', 'subs_fallback_enabled': 'When the main search finds no sentence, search once more with the\nfallback settings below. Untick to leave the note as it is instead.', 'known_words_server': "While Anki is open, Aobana's Settings → Known words can list your decks\nand import the words of the decks you pick, for i+1 sentences.\nOnly this computer can ask, and nothing in your collection changes.", 'known_words_port': 'Aobana asks on this port (5020 unless you change it).\nChange it only if another program uses 5020. Aobana has no field for it:\nset "reibun_port" to the same number in Aobana\'s config.json.', 'immersionkit_fallback_enabled': _IK_FALLBACK_TIP, 'subs_if_none_found': _CHAIN_TIP, 'nadeshiko_if_none_found': _CHAIN_TIP, 'immersionkit_if_none_found': _CHAIN_TIP, 'immersionkit_context_images': "With context on, add the context lines' screenshots after the sentence's.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.", 'immersionkit_context_audio': "With context on, add the context lines' audio after the sentence's.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.", 'subs_context_audio': "With context on, add the context lines' audio around the sentence's, in reading order.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.\n" + _HAS_AUDIO + '.', 'subs_cat_audio': "Search your audiobooks too (Aobana 3.2): each sentence comes with its audio, cut\nfrom the book's audio file. Off, no audiobook sentence is picked.", 'immersionkit_per_title': "Immersion Kit returns this many examples from each title (about 95 titles) in one\nrequest; they are the pool every pick is made from. 5 is the API's smallest.", 'subs_require_audio': 'Only pick a sentence that has audio. When none in the pool has audio, the note is\nleft as it is and the summary says why.\n' + _HAS_AUDIO + '.', 'subs_iplusone': "Only pick an i+1 sentence: the searched word is the only one in it you don't know.\nNeeds Aobana 2.0 or later with your known words imported (Aobana's Settings → Known words).\nA word you already know, or a query of more than one word, gets no sentence; the\nsummary says why. The Reading field is not used: 猫＝ねこ is searched as 猫.", 'nadeshiko_require_media': 'Only pick a sentence that has both a screenshot and audio. When none in the pool\nhas both, the note is left as it is and the summary says why.', 'immersionkit_require_image': 'Only pick a sentence that has a screenshot (7 of 33 sampled for 病人 had none).\nEvery Immersion Kit sentence has audio.', 'immersionkit_furigana': 'Readings from Immersion Kit, as <ruby> over the kanji. Off by default.', 'immersionkit_strip_names': "Drop a (speaker) tag when words follow it, by the same rule as Aobana's No （names）.\nImmersion Kit also uses parentheses for sound cues and glosses, so it is off by default.", 'immersionkit_context': "Put the lines before and after the sentence around it, in the sentence field, and\ntheir images and audio with the sentence's, in reading order.\nOne more request per note, so a run takes about twice as long; the media adds none.", 'nadeshiko_bold_tail': _NADE_BOLD_TAIL_TIP, 'nadeshiko_furigana': "Readings from Nadeshiko's word analysis, as <ruby> over the kanji.\nA sentence without that analysis is written as before, without readings.", 'subs_min_length': _SUBS_LENGTH_TIP, 'subs_max_length': _SUBS_LENGTH_TIP, 'subs_fallback_min_length': _SUBS_LENGTH_TIP, 'subs_fallback_max_length': _SUBS_LENGTH_TIP, 'subs_strip_book_numbers': _BOOK_NUMBERS_TIP, 'subs_folder': 'Only sentences from this title in your Aobana library: a show, a book,\na manga series, an audiobook or a Custom category.\nChoose… lists them; blank searches everything.', 'subs_image_field': "A Manga sentence's page image goes into this field.\nOther media have no image and leave it alone.", 'subs_audio_field': "A sentence's audio goes into this field. Blank puts it after the sentence.\n" + _HAS_AUDIO + '; other sentences leave the field alone.', 'subs_reading_field': _READING_FIELD_TIP, 'nadeshiko_reading_pages': 'With a reading (the Reading field, or furigana such as 的[まと] in the word field),\nNadeshiko is asked for 50 sentences at a time until one reads the word that way,\nat most this many requests per note. Each request counts against the monthly quota.\nMost words find one in the first 50, so they cost one request as before;\na rare reading can cost more.\nNone in that many: the note is left as it is. Without a reading, one request,\nand one more for the fallback search when it is ticked.', 'subs_project_dir': 'Leave blank to use the installed Aobana 2.0 or later, found automatically.\nSet it for a portable or source copy, or to choose between two installs:\nthe folder that holds the aobana folder.', 'subs_python': 'At python, an installed Aobana runs with its own Python, and a source copy\nwith its .venv or venv folder, else python (python3 on a Mac or Linux).\nChange it only to run a source copy with another interpreter.', 'subs_terminal': 'Only applies when this add-on starts Aobana itself. If a server already\nanswers at the Aobana URL (port 5010 by default), it is used as it is.\n"Start minimized" is best-effort: Windows Terminal may ignore it.\nWindows only - elsewhere the server always starts in its own session.'}
+    _PLACEHOLDERS = {'nadeshiko_api_key': 'Paste Nadeshiko API key', 'nadeshiko_base_url': 'https://api.nadeshiko.co/v1', 'nadeshiko_sentence_field': 'Blank = choose in Run dialog', 'nadeshiko_image_field': 'Blank = choose in Run dialog', 'nadeshiko_audio_field': 'Blank = choose in Run dialog', 'nadeshiko_sentence_en_field': 'Blank = choose in Run dialog', 'subs_base_url': 'http://127.0.0.1:5010', 'subs_project_dir': 'Blank = the installed Aobana (2.0 or later)', 'subs_python': 'python', 'note_tags': 'Blank = no tags', 'subs_sentence_field': 'Blank = choose in Run dialog', 'subs_source_field': 'Blank = choose in Run dialog', 'subs_image_field': 'Blank = choose in Run dialog', 'subs_audio_field': 'Blank = choose in Run dialog', 'subs_reading_field': 'Blank = choose in Run dialog', 'reviewer_hotkey_subs': 'Ctrl+Shift+W', 'reviewer_hotkey_nadeshiko': 'Ctrl+Shift+O', 'reviewer_hotkey_immersionkit': 'Ctrl+Shift+K', 'reviewer_hotkey_subs_append': 'Ctrl+Alt+W', 'reviewer_hotkey_nadeshiko_append': 'Ctrl+Alt+O', 'reviewer_hotkey_immersionkit_append': 'Ctrl+Alt+K', 'immersionkit_sentence_field': 'Blank = choose in Run dialog', 'immersionkit_image_field': 'Blank = choose in Run dialog', 'immersionkit_audio_field': 'Blank = choose in Run dialog', 'immersionkit_translation_field': 'Blank = choose in Run dialog', 'immersionkit_source_field': 'Blank = choose in Run dialog'}
+    _TOOLTIPS = {'reviewer_hotkey_subs_append': _APPEND_TIP % 'an Aobana', 'reviewer_hotkey_nadeshiko_append': _APPEND_TIP % 'a Nadeshiko', 'reviewer_hotkey_immersionkit_append': _APPEND_TIP % 'an Immersion Kit', 'subs_base_url': 'The add-on starts its own Aobana on this port for each run,\nso your Aobana app keeps its own port. If another program uses it,\nthe add-on moves to the next free port and shows it here.', 'nadeshiko_sentence_en_field': "The sentence's translation, from Nadeshiko, goes into this field.\nThe Run dialog can choose another field, or (none), each run.", 'nadeshiko_fallback_enabled': 'When the main search finds no sentence, search once more with the\nfallback settings below. Untick to leave the note as it is instead.\nEach fallback is a second request, counted against the monthly quota.', 'subs_fallback_enabled': 'When the main search finds no sentence, search once more with the\nfallback settings below. Untick to leave the note as it is instead.', 'known_words_server': "While Anki is open, Aobana's Settings → Data → Known words can list your decks\nand import the words of the decks you pick, for i+1 sentences.\nOnly this computer can ask, and nothing in your collection changes.", 'known_words_port': 'Aobana asks on this port (5020 unless you change it).\nChange it only if another program uses 5020. Aobana has no field for it:\nset "reibun_port" to the same number in Aobana\'s config.json.', 'immersionkit_fallback_enabled': _IK_FALLBACK_TIP, 'subs_if_none_found': _CHAIN_TIP, 'nadeshiko_if_none_found': _CHAIN_TIP, 'immersionkit_if_none_found': _CHAIN_TIP, 'immersionkit_context_images': "With context on, add the context lines' screenshots after the sentence's.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.", 'immersionkit_context_audio': "With context on, add the context lines' audio after the sentence's.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.", 'subs_context_audio': "With context on, add the context lines' audio around the sentence's, in reading order.\nOff: only the sentence's own. The Run dialog's Context media row starts from this.\n" + _HAS_AUDIO + '.', 'subs_cat_audio': "Search your audiobooks too (Aobana 3.2): each sentence comes with its audio, cut\nfrom the book's audio file. Off, no audiobook sentence is picked.", 'immersionkit_per_title': "Immersion Kit returns this many examples from each title (about 95 titles) in one\nrequest; they are the pool every pick is made from. 5 is the API's smallest.", 'subs_require_audio': 'Only pick a sentence that has audio. When none in the pool has audio, the note is\nleft as it is and the summary says why.\n' + _HAS_AUDIO + '.', 'subs_iplusone': "Only pick an i+1 sentence: the searched word is the only one in it you don't know.\nNeeds Aobana 2.0 or later with your known words imported (Aobana's Settings → Data → Known words).\nA word you already know, or a query of more than one word, gets no sentence; the\nsummary says why. The Reading field is not used: 猫＝ねこ is searched as 猫.", 'nadeshiko_require_media': 'Only pick a sentence that has both a screenshot and audio. When none in the pool\nhas both, the note is left as it is and the summary says why.', 'immersionkit_require_image': 'Only pick a sentence that has a screenshot (7 of 33 sampled for 病人 had none).\nEvery Immersion Kit sentence has audio.', 'immersionkit_furigana': 'Readings from Immersion Kit, as <ruby> over the kanji. Off by default.', 'immersionkit_strip_names': "Drop a (speaker) tag when words follow it, by the same rule as Aobana's No （names）.\nImmersion Kit also uses parentheses for sound cues and glosses, so it is off by default.", 'immersionkit_context': "Put the lines before and after the sentence around it, in the sentence field, and\ntheir images and audio with the sentence's, in reading order.\nOne more request per note, so a run takes about twice as long; the media adds none.", 'nadeshiko_bold_tail': _NADE_BOLD_TAIL_TIP, 'nadeshiko_cat_audiobook': "Search Nadeshiko's audiobooks too. Off, no audiobook sentence is picked.", 'nadeshiko_furigana': "Readings from Nadeshiko's word analysis, as <ruby> over the kanji.\nA sentence without that analysis is written as before, without readings.", 'subs_min_length': _SUBS_LENGTH_TIP, 'subs_max_length': _SUBS_LENGTH_TIP, 'subs_fallback_min_length': _SUBS_LENGTH_TIP, 'subs_fallback_max_length': _SUBS_LENGTH_TIP, 'subs_strip_book_numbers': _BOOK_NUMBERS_TIP, 'subs_folder': 'Only sentences from these titles in your Aobana library: shows, books,\nmanga series, audiobooks or Custom categories.\nChoose... lists them, to tick as many as you want; Clear searches everything again.', 'audio_volume': "How loud the audio written to a note is: 100% is the source's own file,\nthe other steps are quieter, never louder. For Aobana's, Nadeshiko's and\nImmersion Kit's audio. Audio already on your cards stays as it is.", 'note_tags': 'Every note Aobana Reibun writes to gets these tags; put a space between two.\nA note in the run that an earlier run filled gets them too: it is known by its\nfile names (aobana_, nade_, ik_) or its Aobana sentence. So a tag you take off\na filled note comes back when you run Aobana Reibun on that note again.\nBlank: no tags are added, and none are taken off.', 'subs_image_field': "A Manga sentence's page image goes into this field.\nOther media have no image and leave it alone.", 'subs_audio_field': "A sentence's audio goes into this field. Blank puts it after the sentence.\n" + _HAS_AUDIO + '; other sentences leave the field alone.', 'subs_reading_field': _READING_FIELD_TIP, 'nadeshiko_reading_pages': 'With a reading (the Reading field, or furigana such as 的[まと] in the word field),\nNadeshiko is asked for 50 sentences at a time until one reads the word that way,\nat most this many requests per note. Each request counts against the monthly quota.\nMost words find one in the first 50, so they cost one request as before;\na rare reading can cost more.\nNone in that many: the note is left as it is. Without a reading, one request,\nand one more for the fallback search when it is ticked.', 'subs_project_dir': 'Leave blank to use the installed Aobana 2.0 or later, found automatically.\nSet it for a portable or source copy, or to choose between two installs:\nthe folder that holds the aobana folder.', 'subs_python': 'At python, an installed Aobana runs with its own Python, and a source copy\nwith its .venv or venv folder, else python (python3 on a Mac or Linux).\nChange it only to run a source copy with another interpreter.', 'subs_terminal': 'Only applies when this add-on starts Aobana itself. If a server already\nresponds at the Aobana URL (port 5010 by default), it is used as it is.\n"Start minimized" is best-effort: Windows Terminal may ignore it.\nWindows only — elsewhere the server always starts in its own session.'}
     _BROWSE_KEYS = ('subs_project_dir',)
-    _TAB_NOTES = {'General': [('What each source needs', ['<b>Aobana</b>: Aobana 2.0 or later on this computer, found automatically. No key and no quota. One search at a time; its fallback is a second search on your computer, which costs nothing.', '<b>Nadeshiko</b>: an API key. Each key may send 150 requests a minute and 5,000 a month. Each note is one request; with a reading, up to <i>Requests per note for a reading</i> (4), though most words find theirs in the first. <b>Its fallback sends a second request</b> for every note the main search left empty, which counts against the monthly quota.', "<b>Immersion Kit</b>: no key. It allows about one request every 2 seconds, so a run goes one note at a time: about 3.5 minutes per 100 notes, twice that with context (one more request per note; the context lines' images and audio add none). <b>Its fallback sends no request</b>: the one search already returned every candidate, and the fallback picks again from them. With a reading, a note none of whose candidates reads the word that way asks once more, at 50 a title. If it still rate-limits, the run stops and keeps what it found."])]}
+    _TAB_NOTES = {'General': [('What each source needs', ['<b>Aobana</b>: Aobana 2.0 or later on this computer, found automatically. No key and no quota. One search at a time; its fallback is a second search on your computer, which costs nothing.', '<b>Nadeshiko</b>: an API key. Each key may send 150 requests a minute; each account, 10,000 a month. Each note is one request; with a reading, up to <i>Requests per note for a reading</i> (4), though most words find theirs in the first. <b>Its fallback sends a second request</b> for every note the main search left empty, which counts against the monthly quota.', "<b>Immersion Kit</b>: no key. It allows about one request every 2 seconds, so a run goes one note at a time: about 3.5 minutes per 100 notes, twice that with context (one more request per note; the context lines' images and audio add none). <b>Its fallback sends no request</b>: the one search already returned every candidate, and the fallback picks again from them. With a reading, a note none of whose candidates reads the word that way asks once more, at 50 a title. If it still rate-limits, the run stops and keeps what it found."])]}
     _HELP_LINKS = {'nadeshiko_api_key': ('Get key', 'https://nadeshiko.co/user/developer')}
 
     def __init__(self, parent=None) -> None:
@@ -393,6 +528,9 @@ class SettingsDialog(QDialog):
         tip = self._TOOLTIPS.get(key, key)
         label.setToolTip(tip)
         widget.setToolTip(tip)
+        if isinstance(widget, _TitlesLabel):
+            widget.tip = tip
+            widget.show_titles(widget.titles)
         if key == 'subs_terminal' and os.name != 'nt':
             label.setEnabled(False)
             widget.setEnabled(False)
@@ -432,6 +570,10 @@ class SettingsDialog(QDialog):
             return self._make_hotkey_widget(value)
         if key == 'subs_base_url':
             return _UrlLabel(_subs_base_url(dict(self.values, subs_base_url=value)), self)
+        if key == 'subs_folder':
+            return _TitlesLabel(value, self)
+        if key == 'audio_volume':
+            return _VolumeSlider(value, self)
         if isinstance(default, bool):
             widget = QCheckBox(self)
             widget.setChecked(bool(value))
@@ -462,9 +604,15 @@ class SettingsDialog(QDialog):
 
     def _wrap_widget_with_help(self, key: str, widget):
         if key in self._BROWSE_KEYS:
-            return self._with_button(widget, 'Browse…', 'Choose the folder in Explorer', lambda _checked=False, k=key: self._browse(k))
+            return self._with_button(widget, 'Browse...', 'Choose the folder', lambda _checked=False, k=key: self._browse(k))
         if key == 'subs_folder':
-            return self._with_button(widget, 'Choose…', 'Choose from the titles in Aobana', lambda _checked=False: self._choose_title())
+            clear = QPushButton('Clear', self)
+            clear.setToolTip('Search everything again')
+            qconnect(clear.clicked, lambda _checked=False: widget.show_titles(''))
+            container = self._with_button(widget, 'Choose...', 'Choose from the titles in Aobana', lambda _checked=False: self._choose_title(), clear)
+            widget.changed = lambda: clear.setEnabled(bool(widget.titles))
+            widget.changed()
+            return container
         link_info = self._HELP_LINKS.get(key)
         if not link_info:
             return widget
@@ -479,15 +627,17 @@ class SettingsDialog(QDialog):
         layout.addWidget(button)
         return container
 
-    def _with_button(self, widget, text: str, tip: str, on_click):
+    def _with_button(self, widget, text: str, tip: str, on_click, last=None):
         container = QWidget(self)
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(widget)
+        layout.addWidget(widget, 1)
         button = QPushButton(text, container)
         button.setToolTip(tip)
         qconnect(button.clicked, on_click)
         layout.addWidget(button)
+        if last is not None:
+            layout.addWidget(last)
         return container
 
     def _browse(self, key: str) -> None:
@@ -502,7 +652,7 @@ class SettingsDialog(QDialog):
 
     def _choose_title(self) -> None:
         field = self.widgets.get('subs_folder')
-        if not isinstance(field, QLineEdit):
+        if not isinstance(field, _TitlesLabel):
             return
         cfg = dict(self.values)
         for key in ('subs_base_url', 'subs_project_dir', 'subs_python', 'subs_terminal', 'subs_autostart'):
@@ -521,9 +671,9 @@ class SettingsDialog(QDialog):
             return
         finally:
             client.shutdown()
-        picked = _pick_title(self, titles, field.text().strip())
+        picked = _pick_titles(self, titles, field.titles)
         if picked is not None:
-            field.setText(picked)
+            field.show_titles(picked)
 
     def _display_value(self, key: str, default: Any, value: Any) -> Any:
         if isinstance(default, str) and _is_placeholder_config_value(str(value)) and str(value).strip().upper().startswith('REPLACE_'):
@@ -580,6 +730,10 @@ class SettingsDialog(QDialog):
             self._set_combo_value(widget, str(value or ''))
         elif isinstance(widget, _UrlLabel):
             widget.show_url(str(value or ''))
+        elif isinstance(widget, _TitlesLabel):
+            widget.show_titles(value)
+        elif isinstance(widget, _VolumeSlider):
+            widget.setValue(value)
 
     def _set_combo_value(self, widget: QComboBox, value: str) -> None:
         for idx in range(widget.count()):
@@ -593,6 +747,8 @@ class SettingsDialog(QDialog):
         widget = self.widgets[key]
         if key == 'subs_base_url' and (not isinstance(widget, QComboBox)):
             return widget.url if isinstance(widget, _UrlLabel) else DEFAULT_BASE_URL
+        if isinstance(widget, _TitlesLabel):
+            return widget.value()
         if isinstance(widget, QKeySequenceEdit):
             return str(widget.keySequence().toString()).strip()
         if isinstance(widget, QComboBox):
@@ -704,7 +860,7 @@ class BackfillImagesDialog(QDialog):
         self.subs_reading_field.setToolTip(_READING_FIELD_TIP + "\n(none): the word field's own furigana, if it has any.")
         notes.addRow(self.lbl_subs_reading, self.subs_reading_field)
         layout.addWidget(notes_box)
-        self.lbl_target = QLabel('Target Field', self)
+        self.lbl_target = QLabel('Target field', self)
         self.lbl_target.hide()
         self.target_field = QComboBox(self)
         self.target_field.hide()
@@ -734,7 +890,7 @@ class BackfillImagesDialog(QDialog):
         self.replace_chk = self.fill_replace
         self.append_chk = self.fill_append
         bottom = QHBoxLayout()
-        self.settings_btn = QPushButton('Settings…', self)
+        self.settings_btn = QPushButton('Settings...', self)
         qconnect(self.settings_btn.clicked, self._open_settings)
         bottom.addWidget(self.settings_btn)
         self.note_count_label = QLabel('', self)
@@ -827,10 +983,13 @@ class BackfillImagesDialog(QDialog):
         self.nade_cat_live.setChecked(bool(self.cfg.get('nadeshiko_cat_live', True)))
         self.nade_cat_yt = QCheckBox('YouTube', page)
         self.nade_cat_yt.setChecked(bool(self.cfg.get('nadeshiko_cat_yt', True)))
+        self.nade_cat_audio = QCheckBox('Audiobooks', page)
+        self.nade_cat_audio.setChecked(bool(self.cfg.get('nadeshiko_cat_audiobook', False)))
+        self.nade_cat_audio.setToolTip("Search Nadeshiko's audiobooks too. Off, no audiobook sentence is picked.")
         self.nade_req_media = QCheckBox('Req. Image && Audio', page)
         self.nade_req_media.setChecked(bool(self.cfg.get('nadeshiko_require_media', False)))
         self.nade_req_media.setToolTip('Only pick a sentence that has both a screenshot and audio.')
-        for w in (self.nade_cat_anime, self.nade_cat_live, self.nade_cat_yt, self.nade_req_media):
+        for w in (self.nade_cat_anime, self.nade_cat_live, self.nade_cat_yt, self.nade_cat_audio, self.nade_req_media):
             source.addWidget(w)
         source.addStretch(1)
         col.addWidget(source_box)
@@ -902,7 +1061,7 @@ class BackfillImagesDialog(QDialog):
         self.ik_translation_field.setToolTip("The sentence's English translation.")
         write.addRow(QLabel('Translation', page), self.ik_translation_field)
         self.ik_source_field = QComboBox(page)
-        self.ik_source_field.setToolTip('The title the sentence comes from, e.g. Lucky Star.')
+        self.ik_source_field.setToolTip('The title the sentence comes from.')
         write.addRow(QLabel('Source', page), self.ik_source_field)
         ctx_row = QHBoxLayout()
         self.ik_context_chk = QCheckBox('Include context', page)
@@ -1061,7 +1220,7 @@ class BackfillImagesDialog(QDialog):
         self._subs_opts = opts
         col.addWidget(opts_box)
         return page
-    _NADE_TOGGLES = [('cat_anime', 'nade_cat_anime'), ('cat_live', 'nade_cat_live'), ('cat_yt', 'nade_cat_yt'), ('require_media', 'nade_req_media'), ('bold', 'nade_bold'), ('furigana', 'nade_furigana'), ('bold_tail', 'nade_bold_tail')]
+    _NADE_TOGGLES = [('cat_anime', 'nade_cat_anime'), ('cat_live', 'nade_cat_live'), ('cat_yt', 'nade_cat_yt'), ('cat_audiobook', 'nade_cat_audio'), ('require_media', 'nade_req_media'), ('bold', 'nade_bold'), ('furigana', 'nade_furigana'), ('bold_tail', 'nade_bold_tail')]
     _SUBS_TOGGLES = [('cat_subs', 'subs_cat_subs'), ('cat_epub', 'subs_cat_epub'), ('cat_manga', 'subs_cat_manga'), ('cat_audio', 'subs_cat_audio'), ('cat_custom', 'subs_cat_custom'), ('require_audio', 'subs_req_audio'), ('furigana', 'subs_furigana'), ('bold', 'subs_bold'), ('strip_names', 'subs_strip_names'), ('no_repeats', 'subs_no_repeats'), ('context', 'subs_context_chk'), ('strip_book_numbers', 'subs_strip_book_numbers'), ('context_audio', 'subs_ctx_audio'), ('iplusone', 'subs_iplusone_chk')]
     _SUBS_SPINS = [('multi_count', 'subs_multi'), ('context_before', 'subs_context_before'), ('context_after', 'subs_context_after')]
     _IK_TOGGLES = [('cat_anime', 'ik_cat_anime'), ('cat_drama', 'ik_cat_drama'), ('cat_games', 'ik_cat_games'), ('require_image', 'ik_req_image'), ('furigana', 'ik_furigana'), ('bold', 'ik_bold'), ('strip_names', 'ik_strip_names'), ('context', 'ik_context_chk'), ('context_images', 'ik_ctx_images'), ('context_audio', 'ik_ctx_audio')]
@@ -1362,6 +1521,17 @@ def _nade_translation_lang(cfg: Dict[str, Any]) -> str:
     lang = str(cfg.get('nadeshiko_sentence_en_lang', 'en') or 'en').strip().lower()
     return lang if lang in ('en', 'es') else 'en'
 
+def _nade_quota_line(quota: Optional[Dict[str, Any]]) -> str:
+    if not quota:
+        return ''
+    return '\nNadeshiko quota: %s of %s used this month.' % (format(quota['used'], ','), format(quota['limit'], ','))
+
+def _nadeshiko_own_segment(client: NadeshikoApiClient, line: str, lang_code: str) -> Optional[Dict[str, Any]]:
+    want = _same_text(line)
+    found = (client.search(query=_own_query(line), take=_NADE_MAX_TAKE) or {}).get('segments') or []
+    same = [seg for seg in found if isinstance(seg, dict) and _same_text(_postprocess_sentence(_nade_format_sentence(seg, lang_code, bold=False))) == want]
+    return next((seg for seg in same if _nadeshiko_has_media(seg)), same[0] if same else None)
+
 def _nade_translation(segment: Optional[Dict[str, Any]], lang: str) -> str:
     if not isinstance(segment, dict):
         return ''
@@ -1527,7 +1697,9 @@ def _nadeshiko_categories(cfg: Dict[str, Any]) -> Optional[List[str]]:
         cat.append('JDRAMA')
     if cfg.get('nadeshiko_cat_yt', True):
         cat.append('YOUTUBE')
-    return cat if 0 < len(cat) < 3 else None
+    if cfg.get('nadeshiko_cat_audiobook', False):
+        cat.append('AUDIOBOOK')
+    return None if len(cat) == 4 else cat or ['ANIME', 'JDRAMA', 'YOUTUBE']
 
 def _nadeshiko_search_options(cfg: Dict[str, Any]) -> tuple[str, int, str]:
     mode = _nadeshiko_selection_mode(cfg)
@@ -1833,11 +2005,15 @@ _NO_FFMPEG = 'Audio not added, Aobana needs ffmpeg to cut it and found none on t
 _NO_FFMPEG_PRESS = 'Audio not added: Aobana needs ffmpeg to cut it and found none on this computer.'
 _CUT_FAILED = 'Audio not added, Aobana could not cut it:'
 _CUT_FAILED_PRESS = 'Audio not added: Aobana could not cut it.'
-_NO_BOOK_AUDIO = "Audio not added, the audiobook's audio file is not in Aobana's Audiobooks folder or Audio folders (オーディオブックフォルダ, 音声のフォルダ):"
-_NO_BOOK_AUDIO_PRESS = "Audio not added: the audiobook's audio file is not in Aobana's Audiobooks folder or Audio folders (オーディオブックフォルダ, 音声のフォルダ)."
+_NO_BOOK_AUDIO = "Audio not added, the audiobook's audio file is not in Aobana's Audiobooks folder or Audio folders:"
+_NO_BOOK_AUDIO_PRESS = "Audio not added: the audiobook's audio file is not in Aobana's Audiobooks folder or Audio folders."
+_VOLUME_FAILED = 'Audio not added, its volume could not be changed:'
+_VOLUME_FAILED_PRESS = 'Audio not added: its volume could not be changed.'
+_CLIP_LINES = (_NO_FFMPEG, _CUT_FAILED, _NO_BOOK_AUDIO, _VOLUME_FAILED)
+_CLIP_LINES_PRESS = (_NO_FFMPEG_PRESS, _CUT_FAILED_PRESS, _NO_BOOK_AUDIO_PRESS, _VOLUME_FAILED_PRESS)
 _BUSY_BATCH = 'Not searched, Aobana is indexing your library:'
 _BUSY_AGAIN = 'Try again when it has finished.'
-_NO_ANSWER_BATCH = 'Not searched, Aobana did not answer in time:'
+_NO_ANSWER_BATCH = 'Not searched, Aobana did not respond in time:'
 _NO_ANSWER_AGAIN = 'Try again.'
 _IPLUSONE_WHY = {'known': 'the word is already known', 'unsupported': 'i+1 needs one word', 'others': 'the word has sentences, but none is i+1', 'others_audio': 'the word has sentences with audio, but none is i+1', 'none_i1': 'no i+1 sentence found'}
 _IPLUSONE_PRESS = {'known': 'No i+1 sentence: the word is already known.', 'unsupported': 'No i+1 sentence: i+1 needs one word.', 'others': 'No i+1 sentence: the word has sentences, but none is i+1 (i+1 only is on).', 'others_audio': 'No i+1 sentence: the word has sentences with audio, but none is i+1 (i+1 only is on).'}
@@ -1876,8 +2052,13 @@ def _subs_fetch_rows(client: AobanaClient, cfg: Dict[str, Any], query: str, exac
                 lost[-1] = 'all'
         return []
     cfg = dict(cfg, **{key: name in wanted for key, name in _SUBS_CORPORA})
-    media = 'all' if wanted == served - {'audio'} else _subs_media_param(cfg)
-    folder = str(cfg.get('subs_folder', '') or '').strip()
+    wide = media = 'all' if wanted == served - {'audio'} else _subs_media_param(cfg)
+    voiced = wanted & set(_VOICED_MEDIA) if bool(cfg.get('subs_require_audio', False)) else set()
+    if voiced:
+        media = ','.join((name for _key, name in _SUBS_CORPORA if name in voiced))
+    narrowed = media != wide
+    titles = _limit_titles(cfg.get('subs_folder'))
+    folder = titles[0] if len(titles) == 1 else titles or ''
     strip_names = _subs_strip_names(cfg)
     book_numbers = _subs_strip_book_numbers(cfg)
     learn = {'learn': 'only'} if _subs_iplusone(cfg) else {}
@@ -1897,7 +2078,9 @@ def _subs_fetch_rows(client: AobanaClient, cfg: Dict[str, Any], query: str, exac
             if not isinstance(info, dict) or info.get('unsupported') or info.get('target_known'):
                 raise _NotIPlusOne('known' if isinstance(info, dict) and info.get('target_known') else 'unsupported')
         if diagnostics is not None:
-            diagnostics.append({'has_results': bool(rows), 'outside_media': getattr(rows, 'outside_media', []), 'global_total': getattr(rows, 'global_total', None)})
+            outside_of = getattr(client, 'titles_outside', None) if narrowed and titles else None
+            outside = outside_of(titles, wide) if callable(outside_of) else []
+            diagnostics.append({'has_results': bool(rows), 'outside_media': (outside if isinstance(outside, list) else []) if narrowed else getattr(rows, 'outside_media', []), 'global_total': getattr(rows, 'global_total', None)})
         rows = _subs_apply_tag_mode(_subs_keep_audio(_subs_keep_media(rows, cfg), cfg), strip_names)
         asked[limit, sort] = _subs_apply_book_numbers(rows, book_numbers)
         return asked[limit, sort]
@@ -1950,6 +2133,9 @@ def _subs_fetch_rows(client: AobanaClient, cfg: Dict[str, Any], query: str, exac
     if learn and (not picked) and (not_iplusone is not None) and (not any((rows for rows, *_ in stages))):
         rows = _subs_keep_audio(_subs_keep_media(client.search(query, exact=exact, media=media, limit=take, sort=sort, folder=folder), cfg), cfg)
         not_iplusone.append(('others_audio' if cfg.get('subs_require_audio') else 'others') if rows else 'none')
+    if narrowed and (not picked) and (diagnostics is not None) and (not any((rows for rows, *_ in stages))):
+        rows = client.search(query, exact=exact, media=wide, limit=1, sort='recommended', folder=folder)
+        diagnostics.append({'has_results': bool(rows), 'outside_media': getattr(rows, 'outside_media', []), 'global_total': getattr(rows, 'global_total', None)})
     return picked
 
 def _subs_is_manga(row: Dict[str, Any]) -> bool:
@@ -1982,7 +2168,7 @@ def _subs_rendered(rows, furigana: bool, bold: bool, col=None, logger=None, soun
         if col is not None and clips:
             try:
                 for content in clips:
-                    tag = '[sound:%s]' % col.media.write_data(_clip_tag(content)[len('[sound:'):-1], content)
+                    tag = '[sound:%s]' % col.media.write_data(_clip_file(content)[0], content)
                     if sounds is None:
                         one += tag
                     else:
@@ -2036,9 +2222,15 @@ def _keep_port(cfg: Dict[str, Any], url: str) -> None:
     else:
         save()
 
+def _volume(cfg: Dict[str, Any]) -> int:
+    return audio_volume.step(cfg.get('audio_volume', 100))
+
 def _subs_make_client(cfg: Dict[str, Any], logger: Any=None) -> AobanaClient:
-    return AobanaClient(base_url=_subs_base_url(cfg), project_dir=str(cfg.get('subs_project_dir', '') or '').strip(), python_exe=str(cfg.get('subs_python', 'python') or 'python').strip(), window=str(cfg.get('subs_terminal', 'hidden') or 'hidden').strip().lower(), logger=logger, on_move=lambda url: _keep_port(cfg, url))
+    client = AobanaClient(base_url=_subs_base_url(cfg), project_dir=str(cfg.get('subs_project_dir', '') or '').strip(), python_exe=str(cfg.get('subs_python', 'python') or 'python').strip(), window=str(cfg.get('subs_terminal', 'hidden') or 'hidden').strip().lower(), logger=logger, on_move=lambda url: _keep_port(cfg, url))
+    client.volume = _volume(cfg)
+    return client
 _CLIP_MEDIA = ('audio',)
+_VOICED_MEDIA = ('audio',)
 
 def _subs_with_clip(rows, cfg: Dict[str, Any]):
     if not bool(cfg.get('subs_require_audio', False)):
@@ -2047,17 +2239,25 @@ def _subs_with_clip(rows, cfg: Dict[str, Any]):
 
 def _clip_misses(client) -> tuple:
     no_ffmpeg = _client_count(client, 'no_ffmpeg')
-    return (no_ffmpeg, _client_count(client, 'cuts_failed') - no_ffmpeg, _client_count(client, 'clips_gone'))
+    return (no_ffmpeg, _client_count(client, 'cuts_failed') - no_ffmpeg, _client_count(client, 'clips_gone'), _client_count(client, 'volume_failed'))
 
 def _clips_missed(client, before: tuple, rows=()) -> tuple:
     now = _clip_misses(client)
     bookless = any((row.get('media_type') == 'audio' and (not row.get('audio')) for row in rows or ()))
-    return (now[0] > before[0], now[1] > before[1], now[2] > before[2] or bookless)
+    return (now[0] > before[0], now[1] > before[1], now[2] > before[2] or bookless, now[3] > before[3])
+
+def _clip_file(content: bytes, held: str='') -> tuple:
+    import hashlib
+    source, volume = (getattr(content, 'source', None) or content, getattr(content, 'volume', 100))
+    name = getattr(content, 'name', None) or 'aobana_clip_%s.ogg' % hashlib.sha256(source).hexdigest()[:24]
+    for percent in dict.fromkeys((volume,) + audio_volume.STEPS) if held else ():
+        if '[sound:%s]' % audio_volume.named(name, percent) in held:
+            same = content if percent == volume else audio_volume.at_volume(source, percent) or content
+            return (audio_volume.named(name, percent), same)
+    return (audio_volume.named(name, volume), content)
 
 def _clip_tag(content: bytes, held: str='') -> str:
-    import hashlib
-    name = getattr(content, 'name', None)
-    return '[sound:%s]' % (name or 'aobana_clip_%s.ogg' % hashlib.sha256(content).hexdigest()[:24])
+    return '[sound:%s]' % _clip_file(content, held)[0]
 
 def _window_clips(client, got, media: str):
     window = getattr(client, 'context_rows', None)
@@ -2077,6 +2277,41 @@ def _place_clips(html: str, before: List[str], own: Optional[str], after: List[s
         return html.replace(own, b + own + a, 1)
     return html + b + (own or '') + a
 
+def _subs_own_rows(client, cfg: Dict[str, Any], lines: List[str], titles: List[str], wants: set) -> List[Dict[str, Any]]:
+    kinds = getattr(client, 'media_kinds', None)
+    kinds = kinds() if callable(kinds) else None
+    voiced = _subs_wanted_media(cfg) & set(_VOICED_MEDIA) & set(kinds if isinstance(kinds, list) else ())
+    out = []
+    for i, line in enumerate(lines):
+        bare, _sounds = split_sounds(strip_context(line))
+        hint = titles[i] if i < len(titles) else ''
+        row = got = None
+        if wants & {'source', 'image'} or 'data-rowid' in bare:
+            row, _amb, got = sentence_window(client, bare, hint, 0, 0, quick=True)
+        row = _own_row(client, row, got) if row is not None else None
+        if 'audio' in wants and voiced and (not (row or {}).get('audio')):
+            spoken, _amb = locate_sentence(client, bare, hint, audio=True, voiced_only=True, quick=True)
+            if spoken is not None and spoken.get('media_type') in voiced:
+                spoken = _own_row(client, spoken, client.context(spoken, 0, 0))
+                if spoken.get('audio'):
+                    row = dict(row or spoken, media_type=spoken['media_type'], rowid=spoken['rowid'], audio=spoken['audio'], file=spoken.get('file', ''), title=(row or {}).get('title') or spoken.get('title') or '')
+        if row is None:
+            continue
+        if 'source' in wants and (not row.get('title')):
+            found, _amb = locate_sentence(client, bare, '', custom=row['media_type'] == 'custom', audio=row['media_type'] == 'audio')
+            row['title'] = (found or {}).get('title') or ''
+        if 'image' in wants and _subs_is_manga(row):
+            row['_page_image'] = client.page_image(int(row['rowid']))
+        row['display_line'] = bare
+        out.append(row)
+    return out
+
+def _own_row(client, row: Dict[str, Any], got) -> Dict[str, Any]:
+    near = getattr(client, 'context_rows', None)
+    if got is None or not isinstance(near, list) or len(near) != len(got[0]):
+        return dict(row)
+    return {**row, **{k: v for k, v in near[got[1]].items() if v not in (None, '')}, 'title': row.get('title') or '', 'media_type': row.get('media_type')}
+
 def _subs_fetch_native_audio(client, rows, logger, context_audio=False):
     fetch = getattr(client, 'native_audio', None)
     if not callable(fetch):
@@ -2091,7 +2326,41 @@ def _subs_fetch_native_audio(client, rows, logger, context_audio=False):
             row['_context_audio'] = tuple(([clip for clip in (fetch(r) for r in side if r.get('audio')) if clip] for side in near))
 
 def _save_note(col, note) -> None:
+    _add_tags(note, _UNDO.tags)
     _UNDO.pending.append(note)
+
+def _tags_to_add() -> List[str]:
+    return list(dict.fromkeys(unicodedata.normalize('NFC', str(_read_config().get('note_tags') or '')).split()))
+
+def _lacks_tags(note, tags: List[str]) -> List[str]:
+    held = {str(tag).casefold() for tag in getattr(note, 'tags', None) or []}
+    return [tag for tag in tags if tag.casefold() not in held]
+
+def _add_tags(note, tags: List[str]) -> bool:
+    new = _lacks_tags(note, tags)
+    if new and isinstance(getattr(note, 'tags', None), list):
+        note.tags.extend(new)
+        return True
+    return False
+_FILLED_RE = re.compile('(?:\\[sound:|\\bsrc=["\\\']?)(?:aobana_(?:book|custom)_[0-9a-f]{24}|aobana_manga_\\d|nade_\\d{10,}|ik_(?:%s)_)|<span\\b[^>]*\\bclass="[^"]*\\bsubs-sentence\\b' % '|'.join(ik.CATEGORIES), re.IGNORECASE)
+
+def _tag_earlier(col, nids, skipped: Dict[str, Any]) -> None:
+    if not _UNDO.tags:
+        return
+    written = {getattr(note, 'id', None) for note in _UNDO.pending}
+    for nid in nids:
+        note = None if nid in written else _live_note(col, nid)
+        if note is None or not _lacks_tags(note, _UNDO.tags):
+            continue
+        if any((_FILLED_RE.search(str(note[name] or '')) for name in note.keys())) and _add_tags(note, _UNDO.tags):
+            _UNDO.pending.append(note)
+            skipped['tagged'] = skipped.get('tagged', 0) + 1
+
+def _tag_only(self, nids, skipped: Dict[str, Any]) -> None:
+    with _batch_undo(self.mw):
+        _tag_earlier(self.mw.col, nids, skipped)
+    if skipped.get('tagged'):
+        _refresh_after_batch(self.mw, self.browser)
 
 def _write_batch(col, notes) -> None:
     if not notes:
@@ -2111,13 +2380,14 @@ def _write_batch(col, notes) -> None:
         finally:
             if _UNDO.merge is not None:
                 _UNDO.merge()
-_UNDO = types.SimpleNamespace(begin=None, merge=None, pending=None)
+_UNDO = types.SimpleNamespace(begin=None, merge=None, pending=None, tags=[])
 
 @contextmanager
 def _batch_undo(mw):
     col = mw.col
     outer = _UNDO.pending
     _UNDO.pending = []
+    _UNDO.tags = _tags_to_add()
     if outer is not None:
         try:
             yield
@@ -2263,12 +2533,12 @@ def _busy_refuse() -> bool:
     if _BUSY.window is not None:
         _window_update(_busy_text(), _BUSY.estimate.share())
     else:
-        _BUSY.shown = 'Still searching…'
+        _BUSY.shown = 'Still searching...'
         _show_tooltip(_BUSY.shown)
     return True
 
 def _busy_text() -> str:
-    text = 'Still searching…' if _BUSY.still else 'Searching %s…' % _BUSY.label
+    text = 'Still searching...' if _BUSY.still else 'Searching %s...' % _BUSY.label
     return text + _BUSY.estimate.text()
 
 def _busy_begin(label: str, hotkey: bool=True, poll=None, cancel=None) -> None:
@@ -2342,7 +2612,7 @@ def _open_window():
     except Exception:
         return (None, None)
     try:
-        window = QProgressDialog('Searching %s…' % _BUSY.label, 'Cancel', 0, 0, mw)
+        window = QProgressDialog('Searching %s...' % _BUSY.label, 'Cancel', 0, 0, mw)
         window.setWindowTitle(MENU_NAME)
         button = window.findChild(QPushButton)
         button.setAutoDefault(False)
@@ -2473,7 +2743,7 @@ def _error_text(source: str, exc: BaseException) -> str:
     if isinstance(exc, AobanaError):
         return str(exc)
     if _no_answer(exc):
-        return '%s did not answer. Check the connection and try again.' % source
+        return '%s did not respond. Check the connection and try again.' % source
     if isinstance(exc, ImmersionKitError):
         return str(exc)
     return '%s: %s' % (source, exc)
@@ -2523,7 +2793,7 @@ def _run_left_text(done_elapsed: float, count: int, total: int, since_done: floa
     return 'about %d h %d min left' % divmod(minutes, 60)
 
 def _batch_label(source: str, count: int, total: int, run_left: str, note_left: str) -> str:
-    text = 'Searching %s… %d of %d notes' % (source, count, total)
+    text = 'Searching %s... %d of %d notes' % (source, count, total)
     if run_left:
         text += ', ' + run_left
         if note_left:
@@ -2535,7 +2805,7 @@ def _batch_label(source: str, count: int, total: int, run_left: str, note_left: 
 def _run_with_progress(self, source: str, total: int, work, stop, done_count, cancel=None, poll=None) -> bool:
     from aqt.qt import QApplication, QProgressDialog
     steps = max(1, total) * _BAR_STEPS
-    progress = QProgressDialog('Searching %s…' % source, 'Cancel', 0, steps, self)
+    progress = QProgressDialog('Searching %s...' % source, 'Cancel', 0, steps, self)
     progress.setWindowTitle(MENU_NAME)
     try:
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -2845,6 +3115,21 @@ def _nothing_to_fill(note, fields, fill_mode: str) -> Optional[str]:
         return 'filled'
     return None
 
+def _own_lines(note, sent_field: str, fill_mode: str) -> List[str]:
+    if fill_mode != 'skip' or not sent_field or sent_field not in note:
+        return []
+    return [line for line in split_field_lines(note[sent_field]) if field_plain(strip_context(line))]
+
+def _count_left(note, own, fields, skipped: Dict[str, Any]) -> None:
+    if own and any((f and f in note and (not str(note[f] or '').strip()) for f in fields)):
+        skipped['own_left'] = skipped.get('own_left', 0) + 1
+
+def _same_text(html: str) -> str:
+    return re.sub('\\s+', '', unicodedata.normalize('NFKC', field_plain(strip_context(html))))
+
+def _own_query(line: str) -> str:
+    return re.sub('\\s+', ' ', field_plain(strip_context(line)))
+
 def _lacks(note, fields, skipped: Dict[str, Any]) -> bool:
     gone = [f for f in dict.fromkeys(fields) if f and f not in note]
     if not gone:
@@ -2885,9 +3170,16 @@ _NO_READING_LINE = 'No sentence with the word in that reading'
 _BAD_READING_LINE = 'Skipped, the Reading field could not be read (write the reading in kana, e.g. たべる)'
 _BAD_READING_PRESS = 'The Reading field could not be read. Write the reading in kana, e.g. たべる.'
 _NO_READING_PRESS = 'No %s sentence with the word read %s.'
+_OWN_LEFT_LINE = 'Left empty, nothing found for the sentence already on the note'
+_TAGGED_LINE = 'Tagged, filled by an earlier run'
 
 def _skipped_lines(skipped: Dict[str, Any], deleted: int=0, unwritten: int=0) -> str:
-    return _skip_lines(skipped['filled'], skipped['no_fields'], deleted, unwritten, skipped['reading'], skipped.get('missing', 0), skipped.get('lacking', ()))
+    msg = _skip_lines(skipped['filled'], skipped['no_fields'], deleted, unwritten, skipped['reading'], skipped.get('missing', 0), skipped.get('lacking', ()))
+    if skipped.get('own_left'):
+        msg += f"\n{_OWN_LEFT_LINE}: {skipped['own_left']}"
+    if skipped.get('tagged'):
+        msg += f"\n{_TAGGED_LINE}: {skipped['tagged']}"
+    return msg
 
 def _skip_lines(filled: int, no_fields: int, deleted: int, unwritten: int, bad_reading: int=0, missing: int=0, lacking=()) -> str:
     msg = ''
@@ -2929,6 +3221,7 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
     nade_no_media = 0
     nade_no_reading = 0
     nade_media_errors = 0
+    volume, volume_failed = (_volume(self.cfg), 0)
     nade_errors = 0
     first_error = ''
     updated = 0
@@ -2942,6 +3235,8 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         self.cfg['nadeshiko_cat_anime'] = self.nade_cat_anime.isChecked()
         self.cfg['nadeshiko_cat_live'] = self.nade_cat_live.isChecked()
         self.cfg['nadeshiko_cat_yt'] = self.nade_cat_yt.isChecked()
+        if hasattr(self, 'nade_cat_audio'):
+            self.cfg['nadeshiko_cat_audiobook'] = self.nade_cat_audio.isChecked()
         self.cfg['nadeshiko_require_media'] = self.nade_req_media.isChecked()
         self.cfg['nadeshiko_bold'] = self.nade_bold.isChecked()
         self.cfg['nadeshiko_furigana'] = self.nade_furigana.isChecked()
@@ -2957,6 +3252,7 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
     lang = 'jp'
     fill_mode = 'replace' if replace else 'append' if _append_mode else 'skip'
     skipped = {'filled': 0, 'no_fields': 0, 'reading': 0}
+    own: Dict[int, List[str]] = {}
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
@@ -2971,6 +3267,10 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         if why:
             skipped[why] += 1
             continue
+        own[nid] = _own_lines(note, sent_field, fill_mode)
+        if own[nid]:
+            tasks.append((nid, q, q, None, ''))
+            continue
         held = None
         if _append_mode and sent_field in note and note[sent_field].strip():
             held = {field_plain(strip_context(line)) for line in split_field_lines(note[sent_field])}
@@ -2982,11 +3282,13 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         tasks.append((nid, q, word, held, reading))
     if not tasks:
         if empty_queries:
-            self.logger.info(f'Skipped {empty_queries} notes with empty query fields.')
+            self.logger.info(f"Skipped {empty_queries} {('note with an empty query field' if empty_queries == 1 else 'notes with empty query fields')}.")
+        _tag_only(self, nids, skipped)
         _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
         return
     stop = threading.Event()
     fatal_error: List[str] = []
+    reset_quota()
     download_errors = []
 
     def fetch_nade(task):
@@ -2996,7 +3298,10 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         client = NadeshikoApiClient(key, base_url=base_url, stop=stop)
         try:
             misses: List[str] = []
-            segment = _nadeshiko_fetch_segment(client, self.cfg, q_text, _exact_search, min_len, max_len, lang, misses=misses, held=held, reading=reading)
+            if own[nid]:
+                segment = next(filter(None, (_nadeshiko_own_segment(client, line, lang) for line in own[nid])), None)
+            else:
+                segment = _nadeshiko_fetch_segment(client, self.cfg, q_text, _exact_search, min_len, max_len, lang, misses=misses, held=held, reading=reading)
             if not segment:
                 return (nid, q, False, _miss_reason(misses), None, None, None, None)
             text = _nade_format_sentence(segment, lang, bold=bool(self.cfg.get('nadeshiko_bold', True)), furigana=bool(self.cfg.get('nadeshiko_furigana', False)), query=q_text, tail=bool(self.cfg.get('nadeshiko_bold_tail', True)))
@@ -3012,8 +3317,8 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                 except Exception as exc:
                     download_errors.append((nid, str(exc)))
                     return None
-            img_bytes = download(img_url)
-            aud_bytes = download(aud_url)
+            img_bytes = download(img_url) if img_field else None
+            aud_bytes = download(aud_url) if aud_field else None
             return (nid, q, True, segment, text, img_bytes, aud_bytes, None)
         except NadeshikoCancelled:
             return None
@@ -3050,7 +3355,9 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                 continue
             if not success:
                 missed.append(nid)
-                if segment == 'no_media':
+                if own[nid]:
+                    skipped['own_left'] = skipped.get('own_left', 0) + 1
+                elif segment == 'no_media':
                     nade_no_media += 1
                 elif segment == 'reading':
                     nade_no_reading += 1
@@ -3064,6 +3371,9 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
             note_changed = False
             if not img_bytes:
                 note_changed = _clear_missing_media(note, img_field, replace) or note_changed
+            if aud_bytes and aud_field in note and (replace or _append_mode or (not note[aud_field])):
+                aud_bytes = audio_volume.at_volume(aud_bytes, volume)
+                volume_failed += aud_bytes is None
             if not aud_bytes:
                 note_changed = _clear_missing_media(note, aud_field, replace) or note_changed
             changed_sentence = False
@@ -3099,7 +3409,7 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                     self.logger.error(f"Nadeshiko image save failed for '{q}': {e}")
             if aud_bytes and aud_field in note:
                 try:
-                    tail = f'nade_{nid}.mp3'
+                    tail = audio_volume.named(f'nade_{nid}.mp3', volume)
                     media_name_aud = media.write_data(ensure_media_filename_safe(tail), aud_bytes)
                     if _append_mode and note[aud_field] and (not replace):
                         note[aud_field] += f'[sound:{media_name_aud}]'
@@ -3109,11 +3419,16 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                 except Exception as e:
                     nade_media_errors += 1
                     self.logger.error(f"Nadeshiko audio save failed for '{q}': {e}")
+            _count_left(note, own[nid], (img_field, aud_field), skipped)
             if changed_sentence or note_changed:
                 _save_note(col, note)
                 updated += 1
+            elif own[nid]:
+                missed.append(nid)
             else:
                 unwritten += 1
+        if not cancelled:
+            _tag_earlier(col, nids, skipped)
     msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
     if empty_queries:
         msg += f'\nSkipped empty: {empty_queries}'
@@ -3126,10 +3441,13 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         msg += f'\nNo sentence with image and audio (Req. Image & Audio is on): {nade_no_media}'
     if nade_media_errors > 0:
         msg += f'\nMedia download or save errors: {nade_media_errors}'
+    if volume_failed > 0:
+        msg += f'\n{_VOLUME_FAILED} {volume_failed}'
     if nade_errors > 0:
         msg += f'\nNadeshiko errors: {nade_errors}\n{(fatal_error[0] if fatal_error else first_error)}'
     if not_searched and (cancelled or fatal_error):
-        msg += f"\nNot searched ({('cancelled' if cancelled and (not fatal_error) else 'stopped')}): {not_searched}"
+        msg += f"\nNot searched ({('canceled' if cancelled and (not fatal_error) else 'stopped')}): {not_searched}"
+    msg += _nade_quota_line(last_quota())
     self.logger.info(f'Nadeshiko batch: updated={updated} empty={empty_queries} no_result={nade_no_result} no_media={nade_no_media} media_errors={nade_media_errors} errors={nade_errors}')
     _refresh_after_batch(self.mw, self.browser)
     _batch_report(chain, msg, missed, cancelled, parent=self)
@@ -3208,8 +3526,9 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
     not_iplusone: Dict[int, str] = {}
     no_iplusone = 0
     no_reading = lost_custom = lost_audio = 0
-    clips_missed = [0, 0, 0]
+    clips_missed = [0] * len(_CLIP_LINES)
     skipped = {'filled': 0, 'no_fields': 0, 'reading': 0}
+    own: Dict[int, tuple] = {}
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
@@ -3231,6 +3550,11 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if why:
             skipped[why] += 1
             continue
+        lines = _own_lines(note, sent_field, fill_mode)
+        if lines:
+            own[nid] = (lines, split_field_lines(note[source_field]) if source_field else [], {name for name, field in (('audio', audio_field), ('source', source_field), ('image', image_field)) if field and (not note[field].strip())})
+            tasks.append((nid, q, '', None, None))
+            continue
         held = None
         if fill_mode == 'append' and sent_field in note and note[sent_field].strip():
             held = held_sentences(note[sent_field])
@@ -3241,7 +3565,8 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         tasks.append((nid, q, reading_query(q.strip(), reading), None, held))
     if not tasks:
         if empty_queries:
-            self.logger.info(f'Skipped {empty_queries} notes with empty query fields.')
+            self.logger.info(f"Skipped {empty_queries} {('note with an empty query field' if empty_queries == 1 else 'notes with empty query fields')}.")
+        _tag_only(self, nids, skipped)
         _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
         return
     client = _subs_make_client(self.cfg, self.logger)
@@ -3280,7 +3605,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                 if clips:
                     here = sounds + (audio_now or '')
                     before, own, after = ([_clip_tag(c, here) for c in clips[0]], _clip_tag(clips[1], here) if clips[1] else None, [_clip_tag(c, here) for c in clips[2]])
-                    media.update(((_clip_tag(c, here), c) for c in clips[0] + clips[2] + ([clips[1]] if clips[1] else [])))
+                    media.update((_clip_file(c, here) for c in clips[0] + clips[2] + ([clips[1]] if clips[1] else [])))
                     if audio_now is None or (own and own in sounds):
                         sounds = _place_clips(sounds, before, own, after)
                     else:
@@ -3300,6 +3625,11 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                     rewritten = wrap_existing(existing, tally)
                     tally['clips'] = _clips_missed(client, clips)
                     return (nid, q, None, None, rewritten, tally)
+                if nid in own:
+                    rows = _subs_own_rows(client, self.cfg, *own[nid])
+                    _subs_fetch_native_audio(client, rows, self.logger)
+                    tally['clips'] = _clips_missed(client, clips, rows)
+                    return (nid, q, rows, None, None, tally)
                 held_hits = []
                 why = []
                 lost = []
@@ -3349,7 +3679,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         def work():
             try:
                 client.ensure_running(autostart=bool(self.cfg.get('subs_autostart', True)))
-                if iplusone and any((task[3] is None for task in tasks)):
+                if iplusone and any((task[3] is None and task[0] not in own for task in tasks)):
                     client.iplusone_ready()
             except IPlusOneRefused as exc:
                 refused.append(str(exc))
@@ -3387,7 +3717,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                 ambiguous += tally.get('ambiguous', 0)
                 lost_custom += bool(tally.get('lost_custom'))
                 lost_audio += bool(tally.get('lost_audio'))
-                clips_missed = [n + bool(hit) for n, hit in zip(clips_missed, tally.get('clips') or (0, 0, 0))]
+                clips_missed = [n + bool(hit) for n, hit in zip(clips_missed, tally.get('clips') or [0] * len(_CLIP_LINES))]
                 if tally.get('why'):
                     not_iplusone[nid] = tally['why']
                 if tally.get('nothing_new'):
@@ -3414,10 +3744,14 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                         note[audio_field] = audio_html
                         changed = True
                     if changed:
-                        for tag, content in media.items():
-                            col.media.write_data(tag[len('[sound:'):-1], content)
+                        for name, content in media.items():
+                            col.media.write_data(name, content)
                         _save_note(col, note)
                         updated += 1
+                    continue
+                if not rows and nid in own:
+                    skipped['own_left'] = skipped.get('own_left', 0) + 1
+                    missed.append(nid)
                     continue
                 if not rows:
                     if tally.get('no_reading'):
@@ -3483,11 +3817,16 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                     if _subs_write_page_images(col, note, image_field, [r['_page_image'] for r in found], [r.get('rowid') for r in found], replace=replace, append=_append_mode):
                         images_added += len(found)
                         changed = True
+                _count_left(note, own.get(nid), (audio_field,) if audio_field or changed else (image_field, source_field), skipped)
                 if changed:
                     _save_note(col, note)
                     updated += 1
+                elif nid in own:
+                    missed.append(nid)
                 else:
                     unwritten += 1
+            if not cancelled:
+                _tag_earlier(col, nids, skipped)
         msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
         if empty_queries:
             msg += f'\nSkipped empty: {empty_queries}'
@@ -3498,7 +3837,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
             msg += f'\n{_NO_READING_LINE}: {no_reading}'
         if no_audio:
             msg += f'\nNo sentence with audio (Req. Audio is on): {no_audio}'
-        for line, notes_for in zip((_NO_FFMPEG, _CUT_FAILED, _NO_BOOK_AUDIO), clips_missed):
+        for line, notes_for in zip(_CLIP_LINES, clips_missed):
             if notes_for:
                 msg += f'\n{line} {notes_for}'
         if lost_custom:
@@ -3534,9 +3873,11 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if search_diagnostics and (not errors) and (not busy) and (not cancelled) and all((not d['has_results'] for d in search_diagnostics)) and (not any((why.startswith('others') for why in not_iplusone.values()))):
             selected_media = [kind for kind, key in (('subs', 'subs_cat_subs'), ('books', 'subs_cat_epub'), ('manga', 'subs_cat_manga'), ('audio', 'subs_cat_audio'), ('custom', 'subs_cat_custom')) if _subs_ticked(self.cfg, key) and (not (kind == 'audio' and lost_audio))]
             try:
-                msg += '\n' + client.empty_search_reason(search_diagnostics, selected_media or ['subs', 'books', 'manga', 'custom'], iplusone=iplusone)
+                msg += '\n' + client.empty_search_reason(search_diagnostics, selected_media or ['subs', 'books', 'manga', 'custom'], iplusone=iplusone, titles=len(_limit_titles(self.cfg.get('subs_folder'))))
             except AobanaError as exc:
                 msg += '\n' + str(exc)
+        elif _titles_outside(search_diagnostics):
+            msg += '\n' + TITLES_GONE + _titles_shown(_titles_outside(search_diagnostics)) + '.'
         if busy:
             msg += f'\n{_BUSY_BATCH} {busy}\n{_BUSY_AGAIN}'
         if no_answer:
@@ -3544,7 +3885,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if errors:
             msg += f'\nErrors: {errors}'
         if cancelled and not_searched:
-            msg += f'\nNot searched (cancelled): {not_searched}'
+            msg += f'\nNot searched (canceled): {not_searched}'
         elif halted and not_searched:
             msg += f'\nNot searched: {not_searched}\n{halted[0]}'
         self.logger.info(f'Subs batch: updated={updated} empty={empty_queries} no_result={no_result} errors={errors} field={sent_field!r} source={source_field!r} replace={replace}')
@@ -3618,6 +3959,11 @@ def _ik_fetch_example(client: ImmersionKitClient, cfg: Dict[str, Any], query: st
         return picked
     return _ik_pick(examples, _ik_selection_mode(cfg, 'immersionkit_fallback_selection'), max(0, _ik_int(cfg, 'immersionkit_fallback_min_length', 2)), _ik_int(cfg, 'immersionkit_fallback_max_length', 200) or None)
 
+def _ik_own_example(client: ImmersionKitClient, line: str) -> Optional[Dict[str, Any]]:
+    want = _same_text(line)
+    same = [e for e in client.search(_own_query(line)) if want in (_same_text(ik.render(e, False, False, False)), _same_text(ik.render(e, False, False, True)))]
+    return max(same, key=lambda e: bool(e.get('image')) + bool(e.get('sound')), default=None)
+
 def _ik_context(client: ImmersionKitClient, example: Dict[str, Any], cfg: Dict[str, Any]) -> tuple:
     if not cfg.get('immersionkit_context', False):
         return ([], [])
@@ -3632,10 +3978,11 @@ def _ik_media(client: ImmersionKitClient, example: Dict[str, Any], context: tupl
     if cfg is not None and (not cfg.get('immersionkit_context_images' if kind == 'image' else 'immersionkit_context_audio', True)):
         context = ([], [])
     before, after = context
-    lines = [(item, ik.media_url(example, item, kind)) for item in list(before) + [example] + list(after)]
-    lines = [(item, url) for item, url in lines if url]
-    if not lines:
+    named = [item for item in list(before) + [example] + list(after) if str(item.get(kind, '') or '').strip()]
+    if not named:
         return []
+    title = '' if '/' in str(example.get(kind, '') or '') else client.title_of(str(example.get('title', '') or ''))
+    lines = [(item, ik.media_url(example, item, kind, title)) for item in named]
     if len(lines) == 1:
         return [(lines[0][0], client.download(lines[0][1]))]
     import concurrent.futures
@@ -3673,6 +4020,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
     empty_queries = 0
     fill_mode = 'replace' if replace else 'append' if append else 'skip'
     skipped = {'filled': 0, 'no_fields': 0, 'reading': 0}
+    own: Dict[int, List[str]] = {}
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
@@ -3687,6 +4035,10 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         if why:
             skipped[why] += 1
             continue
+        own[nid] = _own_lines(note, sent_field, fill_mode)
+        if own[nid]:
+            tasks.append((nid, q, None, ''))
+            continue
         held = None
         if append and sent_field and (sent_field in note) and note[sent_field].strip():
             held = {field_plain(strip_context(line)) for line in split_field_lines(note[sent_field])}
@@ -3697,6 +4049,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         word, reading = card_word(q, reading_html)
         tasks.append((nid, word, held, reading))
     if not tasks:
+        _tag_only(self, nids, skipped)
         _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
         return
     stop = threading.Event()
@@ -3713,12 +4066,15 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
                 return
             misses: List[str] = []
             try:
-                example = _ik_fetch_example(client, cfg, q, exact, held=held, misses=misses, reading=reading)
+                if own[nid]:
+                    example = next(filter(None, (_ik_own_example(client, line) for line in own[nid])), None)
+                else:
+                    example = _ik_fetch_example(client, cfg, q, exact, held=held, misses=misses, reading=reading)
                 if example is None:
                     keep((nid, q, None, _miss_reason(misses) or '', None))
                     continue
                 wants = sent_field or fields['image_field'] or fields['audio_field']
-                context = _ik_context(client, example, cfg) if wants else ([], [])
+                context = _ik_context(client, example, cfg) if wants and (not own[nid]) else ([], [])
                 got = {'sentence': _ik_sentence_html(client, example, cfg, context, q) if sent_field else ''}
                 if fields['source_field']:
                     got['source'] = client.title_of(str(example.get('title', '') or ''))
@@ -3739,6 +4095,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
     cancelled = _run_with_progress(self, 'Immersion Kit', len(tasks), work, stop, lambda: len(kept))
     results = kept.snapshot()
     updated = no_result = no_image = no_reading = media_errors = context_media_errors = errors = 0
+    volume, volume_failed = (_volume(self.cfg), 0)
     first_error = ''
 
     def write(note, field, value, sep='<br>') -> bool:
@@ -3757,7 +4114,9 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         for nid, q, example, why, got in results:
             if example is None:
                 missed.append(nid)
-                if why == 'no_image':
+                if own[nid] and (not why.startswith('error:')):
+                    skipped['own_left'] = skipped.get('own_left', 0) + 1
+                elif why == 'no_image':
                     no_image += 1
                 elif why == 'reading':
                     no_reading += 1
@@ -3772,6 +4131,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
             if note is None:
                 deleted += 1
                 continue
+            unchanged = False
             changed = write(note, sent_field, got.get('sentence', ''))
             changed = write(note, fields['translation_field'], str(example.get('translation', '') or '').strip()) or changed
             changed = write(note, fields['source_field'], got.get('source', '')) or changed
@@ -3787,8 +4147,14 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
                         continue
                     if not field or field not in note:
                         continue
+                    name = ik.media_name(item, kind)
+                    if kind == 'sound':
+                        name, data = (audio_volume.named(name, volume), audio_volume.at_volume(data, volume))
+                        if data is None:
+                            unchanged = True
+                            continue
                     try:
-                        names.append(media.write_data(ensure_media_filename_safe(ik.media_name(item, kind)), data))
+                        names.append(media.write_data(ensure_media_filename_safe(name), data))
                     except Exception as exc:
                         media_errors += 1
                         self.logger.error(f"Immersion Kit media save failed for '{q}': {exc}")
@@ -3796,11 +4162,17 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
                     changed = _clear_missing_media(note, field, replace) or changed
                 if names:
                     changed = write(note, field, ''.join((tag % name for name in names)), sep='') or changed
+            volume_failed += unchanged
+            _count_left(note, own[nid], (fields['image_field'], fields['audio_field']), skipped)
             if changed:
                 _save_note(col, note)
                 updated += 1
+            elif own[nid]:
+                missed.append(nid)
             else:
                 unwritten += 1
+        if not cancelled:
+            _tag_earlier(col, nids, skipped)
     not_searched = len(tasks) - len(results)
     msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
     if empty_queries:
@@ -3816,12 +4188,14 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         msg += f'\nMedia download or save errors: {media_errors}'
     if context_media_errors:
         msg += f"\nContext lines' media not downloaded: {context_media_errors}"
+    if volume_failed:
+        msg += f'\n{_VOLUME_FAILED} {volume_failed}'
     if errors:
         msg += f'\nImmersion Kit errors: {errors}\n{first_error}'
     if fatal:
         msg += f'\n{fatal[0]}'
     if not_searched and (cancelled or fatal):
-        msg += f"\nNot searched ({('cancelled' if cancelled and (not fatal) else 'stopped')}): {not_searched}"
+        msg += f"\nNot searched ({('canceled' if cancelled and (not fatal) else 'stopped')}): {not_searched}"
     self.logger.info(f'Immersion Kit batch: updated={updated} empty={empty_queries} no_result={no_result} no_image={no_image} media_errors={media_errors} errors={errors} not_searched={not_searched}')
     _refresh_after_batch(self.mw, self.browser)
     _batch_report(chain, msg, missed, cancelled, parent=self)
@@ -3847,7 +4221,7 @@ def _on_run(self) -> None:
     provider = _selected_provider(self)
     chain = [provider] + (self._chain_after(provider) if hasattr(self, '_chain_after') else [])
     if not query_field:
-        showWarning('Please specify a Query Field.')
+        showWarning('Choose a query field.')
         return
     for name in chain:
         where = '' if name == provider else f' ({name} runs if nothing is found; its fields are on its tab.)'
@@ -3861,7 +4235,7 @@ def _on_run(self) -> None:
                 showWarning('Choose at least one field to write to.' + where)
                 return
         elif not self.subs_sentence_field.currentText().strip():
-            showWarning('Please specify a Sentence Field.' + where)
+            showWarning('Choose a sentence field.' + where)
             return
         clash = _write_field_on_query(self, name, query_field)
         if clash:
@@ -4149,17 +4523,30 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
         misses: List[str] = []
         segment = _nadeshiko_fetch_segment(client, cfg, query_text, exact, min_len, max_len, lang, misses=misses, held=held, reading=reading)
         if not segment:
-            return (None, misses, None, None, '')
+            return (None, misses, None, None, '', [])
         urls = segment.get('urls') or {}
         img_url = str(urls.get('imageUrl', '') or '').strip()
         audio_url = str(urls.get('audioUrl', '') or '').strip()
-        img_bytes = client.download(img_url) if img_url else None
-        aud_bytes = client.download(audio_url) if audio_url else None
-        return (segment, misses, img_bytes, aud_bytes, audio_url)
+        failed: List[str] = []
+
+        def download(url, kind):
+            if not url:
+                return None
+            try:
+                return client.download(url)
+            except NadeshikoCancelled:
+                raise
+            except Exception as exc:
+                get_logger().error('Nadeshiko media download failed: %s', exc)
+                failed.append(kind)
+                return None
+        img_bytes = download(img_url, 'image') if image_field else None
+        aud_bytes = download(audio_url, 'audio') if audio_field else None
+        return (segment, misses, img_bytes, aud_bytes, audio_url, failed)
 
     def apply(result):
         try:
-            segment, misses, img_bytes, aud_bytes, audio_url = result
+            segment, misses, img_bytes, aud_bytes, audio_url, failed = result
             if not segment:
                 why = _miss_reason(misses)
                 _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, 'No Nadeshiko sentence with image and audio (Req. Image & Audio is on).' if why == 'no_media' else _NO_READING_PRESS % ('Nadeshiko', reading) if why == 'reading' else 'No new Nadeshiko sentence found.' if held else 'No Nadeshiko results found.', notes)
@@ -4180,6 +4567,11 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
                 put(translation_field, translation)
                 updated = True
             media = col.media
+            lost = ''.join(('\n(The %s could not be downloaded.)' % kind for kind in failed))
+            if aud_bytes and audio_field:
+                aud_bytes = audio_volume.at_volume(aud_bytes, _volume(cfg))
+                if aud_bytes is None:
+                    lost += '\n(%s)' % _VOLUME_FAILED_PRESS
             if not img_bytes:
                 updated = _clear_missing_media(note, image_field, not append) or updated
             if not aud_bytes:
@@ -4193,7 +4585,7 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
                 elif add_image_to_note(note, image_field, img_media_name, replace=True):
                     updated = True
             if aud_bytes and audio_field:
-                aud_tail = audio_url.split('/')[-1].split('?')[0] or 'nadeshiko.mp3'
+                aud_tail = audio_volume.named(audio_url.split('/')[-1].split('?')[0] or 'nadeshiko.mp3', _volume(cfg))
                 aud_media_name = media.write_data(ensure_media_filename_safe(aud_tail), aud_bytes)
                 if append and audio_field in note and note[audio_field]:
                     put(audio_field, f'[sound:{aud_media_name}]', '')
@@ -4203,9 +4595,9 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
             if updated:
                 _hotkey_save(mw, col, note)
                 mw.reset()
-                showInfo(('Nadeshiko media (and sentence) appended to current card.' if append else 'Nadeshiko media (and sentence) added to current card.') + _hotkey_notes(notes))
+                showInfo(('Nadeshiko media (and sentence) appended to current card.' if append else 'Nadeshiko media (and sentence) added to current card.') + lost + _hotkey_notes(notes))
             else:
-                showInfo('Nothing was updated.' + _hotkey_notes(notes))
+                showInfo('Nothing was updated.' + lost + _hotkey_notes(notes))
         except Exception as e:
             showWarning(f'Failed to add Nadeshiko media: {e}')
     _hotkey_search('Nadeshiko', fetch, apply, cancel=stop.set, on_error=lambda text: _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, text, notes, failed=True))
@@ -4300,10 +4692,9 @@ def quick_add_subs_for_current_card(mw, then=None, tried=(), notes=(), append: b
                     if _subs_is_manga(row):
                         row['_page_image'] = client.page_image(int(row.get('rowid')))
             _subs_fetch_native_audio(client, rows, get_logger(), bool(cfg.get('subs_context', False)) and bool(cfg.get('subs_context_audio', True)))
-            clips_missed.extend((line for line, hit in zip((_NO_FFMPEG_PRESS, _CUT_FAILED_PRESS, _NO_BOOK_AUDIO_PRESS), _clips_missed(client, (0, 0, 0), rows)) if hit))
+            clips_missed.extend((line for line, hit in zip(_CLIP_LINES_PRESS, _clips_missed(client, (0,) * len(_CLIP_LINES), rows)) if hit))
             rows = _subs_with_clip(rows, cfg)
-            outside = list(dict.fromkeys((str(name) for d in diagnostics for name in d.get('outside_media', []))))
-            return (rows, outside, any((d.get('has_results') for d in diagnostics)))
+            return (rows, _titles_outside(diagnostics), any((d.get('has_results') for d in diagnostics)))
         finally:
             client.shutdown()
 
@@ -4311,12 +4702,14 @@ def quick_add_subs_for_current_card(mw, then=None, tried=(), notes=(), append: b
         try:
             rows, outside, had_rows = result
             sounds = [] if wants_audio else None
+            gone = 'Title%s unavailable in Aobana: %s.' % ('' if len(outside) == 1 else 's', _titles_shown(outside)) if outside else ''
+            all_gone = bool(outside) and len(outside) >= len(_limit_titles(cfg.get('subs_folder')))
             text, title = _subs_rendered(rows or [], bool(cfg.get('subs_furigana', True)), bool(cfg.get('subs_bold', True)), mw.col, get_logger(), sounds)
             if not text and held_hits:
                 showInfo('No new Aobana sentence: the card has every one found.')
                 return
             if not text:
-                _hotkey_none(mw, _PROVIDER_SUBS, then, tried, _NO_READING_PRESS % ('Aobana', unfit[0]) if unfit else _IPLUSONE_PRESS[not_iplusone[0]] if not_iplusone and not_iplusone[0] != 'none' else _CUSTOM_NEEDS_20_PRESS if lost_custom and lost_custom[0] == 'all' else _AUDIO_NEEDS_32_PRESS if lost_audio and lost_audio[0] == 'all' else 'Title unavailable in Aobana: %s.' % ', '.join(outside) if outside else 'No Aobana i+1 sentence found (i+1 only is on).' if _subs_iplusone(cfg) and (not not_iplusone) else ' '.join(['No Aobana sentence with audio found (Req. Audio is on).'] + clips_missed) if cfg.get('subs_require_audio') and had_rows else 'No Aobana results found.', notes)
+                _hotkey_none(mw, _PROVIDER_SUBS, then, tried, (_NO_READING_PRESS % ('Aobana', unfit[0]) if unfit else _IPLUSONE_PRESS[not_iplusone[0]] if not_iplusone and not_iplusone[0] != 'none' else _CUSTOM_NEEDS_20_PRESS if lost_custom and lost_custom[0] == 'all' else _AUDIO_NEEDS_32_PRESS if lost_audio and lost_audio[0] == 'all' else gone if all_gone else 'No Aobana i+1 sentence found (i+1 only is on).' if _subs_iplusone(cfg) and (not not_iplusone) else ' '.join(['No Aobana sentence with audio found (Req. Audio is on).'] + clips_missed) if cfg.get('subs_require_audio') and had_rows else 'No Aobana results found.') + (' ' + gone if gone and (not all_gone) else ''), notes)
                 return
             col, note = _hotkey_note(mw, nid)
             if note is None:
@@ -4349,6 +4742,8 @@ def quick_add_subs_for_current_card(mw, then=None, tried=(), notes=(), append: b
                 image_note += f'\n({_AUDIO_NEEDS_32_PRESS})'
             for line in clips_missed:
                 image_note += f'\n({line})'
+            if gone:
+                image_note += f'\n({gone})'
             if updated:
                 _hotkey_save(mw, col, note)
                 mw.reset()
@@ -4445,6 +4840,7 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
     def apply(result):
         try:
             example, misses, got = result
+            lost = ''
             if not example:
                 why = _miss_reason(misses)
                 _hotkey_none(mw, _PROVIDER_IMMERSIONKIT, then, tried, 'No Immersion Kit sentence with an image (Req. Image is on).' if why == 'no_image' else _NO_READING_PRESS % ('Immersion Kit', reading) if why == 'reading' else 'No new Immersion Kit sentence found.' if held else 'No Immersion Kit results found.', notes)
@@ -4469,7 +4865,14 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
             for kind, target, tag in (('image', image_field, '<img src="%s">'), ('sound', audio_field, '[sound:%s]')):
                 if not target or target not in note:
                     continue
-                names = [col.media.write_data(ensure_media_filename_safe(ik.media_name(item, kind)), data) for item, data in got.get(kind) or [] if data]
+                if any((data is None for _item, data in got.get(kind) or [])):
+                    lost += '\n(The %s could not be downloaded.)' % ('audio' if kind == 'sound' else kind)
+                files = [(ik.media_name(item, kind), data) for item, data in got.get(kind) or [] if data]
+                if kind == 'sound':
+                    files = [(audio_volume.named(name, _volume(cfg)), audio_volume.at_volume(data, _volume(cfg))) for name, data in files]
+                    if any((data is None for _name, data in files)):
+                        lost += '\n(%s)' % _VOLUME_FAILED_PRESS
+                names = [col.media.write_data(ensure_media_filename_safe(name), data) for name, data in files if data]
                 if names:
                     put(target, ''.join((tag % name for name in names)), '')
                     updated = True
@@ -4478,9 +4881,9 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
             if updated:
                 _hotkey_save(mw, col, note)
                 mw.reset()
-                showInfo(('Immersion Kit sentence appended to current card.' if append else 'Immersion Kit sentence added to current card.') + _hotkey_notes(notes))
+                showInfo(('Immersion Kit sentence appended to current card.' if append else 'Immersion Kit sentence added to current card.') + lost + _hotkey_notes(notes))
             else:
-                showInfo('Nothing was updated.' + _hotkey_notes(notes))
+                showInfo('Nothing was updated.' + lost + _hotkey_notes(notes))
         except Exception as exc:
             showWarning(f'Failed to add an Immersion Kit sentence: {exc}')
     _hotkey_search('Immersion Kit', fetch, apply, cancel=stop.set, on_error=lambda text: _hotkey_none(mw, _PROVIDER_IMMERSIONKIT, then, tried, text, notes, failed=True))

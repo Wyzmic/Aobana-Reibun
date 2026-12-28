@@ -8,8 +8,9 @@ import subprocess
 import threading
 import time
 import urllib.parse as urllib_parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import requests
+from .audio_volume import at_volume
 from .discovery import DEFAULT_PYTHON, DiscoveryError, resolve
 DEFAULT_BASE_URL = 'http://127.0.0.1:5010'
 _STARTUP_TIMEOUT_S = 90.0
@@ -61,10 +62,16 @@ _SW_SHOWMINNOACTIVE = 7
 class AobanaError(Exception):
     pass
 BUSY_MESSAGE = 'Aobana is indexing your library. Try again when it has finished.'
-NO_KNOWN_WORDS_MESSAGE = 'i+1 only needs your known words in Aobana, and it has none yet. In Aobana, import them under Settings → Known words (設定 → 既知語), or untick i+1 only.'
+TITLES_GONE = 'Folder or title unavailable in Aobana: '
+TITLE_MEDIA = {'subs': 'Subtitles', 'epub': 'Books', 'manga': 'Manga', 'audio': 'Audiobooks', 'custom': 'Custom'}
+
+def title_label(title: str) -> str:
+    media, parted, name = title.partition('::')
+    return '%s (%s)' % (name, TITLE_MEDIA[media]) if parted and media in TITLE_MEDIA else title
+NO_KNOWN_WORDS_MESSAGE = 'i+1 only needs your known words in Aobana, and it has none yet. In Aobana, import them under Settings → Data → Known words, or untick i+1 only.'
 IPLUSONE_NEEDS_20 = 'i+1 only needs Aobana 2.0 or later.'
-IPLUSONE_UNKNOWN = 'Could not tell whether Aobana can pick i+1 sentences: it did not answer in time, or its answer could not be read. Try again.'
-NO_ANSWER_MESSAGE = 'Aobana did not answer in time. Try again.'
+IPLUSONE_UNKNOWN = 'Could not tell whether Aobana can pick i+1 sentences: it did not respond in time, or its response could not be read. Try again.'
+NO_ANSWER_MESSAGE = 'Aobana did not respond in time. Try again.'
 
 class IPlusOneRefused(AobanaError):
     pass
@@ -276,7 +283,20 @@ def plain_text(display_line: str) -> str:
 
 class NativeClip(bytes):
     name = None
+    volume = 100
+    source = None
 _CLIP_BYTES = 16 * 1024 * 1024
+
+def _silent_opus(data: bytes) -> bool:
+    at = skip = last = 0
+    opus = False
+    while data[at:at + 4] == b'OggS' and at + 27 <= len(data):
+        body = at + 27 + data[at + 26]
+        if data[body:body + 8] == b'OpusHead':
+            opus, skip = (True, int.from_bytes(data[body + 10:body + 12], 'little'))
+        last = max(last, int.from_bytes(data[at + 6:at + 14], 'little', signed=True))
+        at = body + sum(data[at + 27:body])
+    return opus and at >= len(data) and (last <= skip)
 
 def book_clip_name(row) -> str:
     import hashlib
@@ -302,9 +322,12 @@ class AobanaClient:
         self._request_lock = threading.Lock()
         self.context_missing_reason = ''
         self.context_rows: List[Dict[str, Any]] = []
+        self.volume = 100
+        self.volume_failed = 0
         self.cuts_failed = 0
         self.no_ffmpeg = 0
         self.clips_gone = 0
+        self._outside: Dict[tuple, List[str]] = {}
         self._searching: Optional[Dict[str, Any]] = None
         self._capabilities: Optional[Dict[str, Any]] = None
         self._capabilities_failed = False
@@ -359,7 +382,7 @@ class AobanaClient:
         if port_open and self._may_move:
             self._move_to_spare_port('is taken by another program')
         elif port_open:
-            raise AobanaError('Something is already listening on %s but is not answering as Aobana.\nClose it, or start Aobana yourself, and try again.' % self.base_url)
+            raise AobanaError('Something is already listening on %s but is not responding as Aobana.\nClose it, or start Aobana yourself, and try again.' % self.base_url)
         self._launch(install)
         if self._wait_for_start(tick):
             return True
@@ -390,11 +413,11 @@ class AobanaClient:
                     pass
             self._cancelled.wait(_STARTUP_POLL_S)
         self.shutdown()
-        raise AobanaError('Aobana did not answer within %d seconds of starting.' % int(_STARTUP_TIMEOUT_S))
+        raise AobanaError('Aobana did not respond within %d seconds of starting.' % int(_STARTUP_TIMEOUT_S))
 
     def _check_cancelled(self) -> None:
         if self._cancelled.is_set():
-            raise AobanaError('Cancelled.')
+            raise AobanaError('Canceled.')
 
     @staticmethod
     def server_argv(python: str) -> List[str]:
@@ -460,7 +483,7 @@ class AobanaClient:
         except Exception:
             pass
 
-    def search(self, query: str, *, exact: bool=False, media: str='all', limit: int=100, sort: str='recommended', folder: str='', learn: str='') -> SearchResults:
+    def search(self, query: str, *, exact: bool=False, media: str='all', limit: int=100, sort: str='recommended', folder: Union[str, List[str]]='', learn: str='') -> SearchResults:
         if '＝' in query and (not self.reading_search()):
             if not self.capabilities_known:
                 raise AobanaNoAnswer(NO_ANSWER_MESSAGE)
@@ -484,13 +507,13 @@ class AobanaClient:
             except requests.Timeout:
                 raise AobanaError('Aobana did not finish this search within an hour.')
             except requests.ConnectionError:
-                raise AobanaError('Aobana stopped answering during the search.')
+                raise AobanaError('Aobana stopped responding during the search.')
             except Exception as exc:
                 raise AobanaError('Aobana request failed: %s' % exc)
             finally:
                 self._searching = None
         if resp.status_code == 499:
-            raise AobanaError('Aobana cancelled the query — something else is searching from this machine at the same time.')
+            raise AobanaError('Aobana canceled the query — something else is searching from this machine at the same time.')
         _raise_if_busy(resp)
         if resp.status_code == 409 and learn:
             raise NoKnownWords(NO_KNOWN_WORDS_MESSAGE)
@@ -503,7 +526,7 @@ class AobanaClient:
         if not isinstance(payload, dict):
             raise AobanaError('Aobana returned a response that was not JSON.')
         if payload.get('aborted'):
-            raise AobanaError('Aobana cancelled the query.')
+            raise AobanaError('Aobana canceled the query.')
         if '＝' in query and isinstance(payload.get('reading_dropped'), list) and payload['reading_dropped']:
             self.reading_unfit += 1
             raise ReadingUnfit(query)
@@ -606,6 +629,18 @@ class AobanaClient:
         names = payload.get('all_folders') if isinstance(payload, dict) else None
         return [str(name) for name in names or [] if name]
 
+    def titles_outside(self, titles: List[str], media: str) -> List[str]:
+        key = (tuple(titles), media)
+        if key not in self._outside:
+            with self._request_lock:
+                try:
+                    resp = requests.get(self.base_url + '/api/search', params={'q': '', 'limit': 1, 'media': media, 'folder': list(titles)}, timeout=_SEARCH_TIMEOUT_S)
+                    names = resp.json().get('outside_media') if resp.status_code == 200 else None
+                except Exception:
+                    names = None
+            self._outside[key] = [str(name) for name in names] if isinstance(names, list) else []
+        return self._outside[key]
+
     def _library_get(self, path: str) -> Dict[str, Any]:
         with self._request_lock:
             try:
@@ -621,7 +656,7 @@ class AobanaClient:
             except Exception as exc:
                 raise AobanaError("Could not check Aobana's library: %s" % exc)
 
-    def empty_search_reason(self, diagnostics: List[Dict[str, Any]], selected_media: List[str], iplusone: bool=False) -> str:
+    def empty_search_reason(self, diagnostics: List[Dict[str, Any]], selected_media: List[str], iplusone: bool=False, titles: int=0) -> str:
         state = self._library_get('/api/library/outdated')
         if state.get('has_database') is False:
             return 'Aobana has no database. Index the library in Aobana.'
@@ -634,14 +669,16 @@ class AobanaClient:
         if disabled:
             messages.append('Turned off in Aobana: ' + ', '.join(disabled) + '.')
         if outside:
-            messages.append('Folder or title unavailable in Aobana: ' + ', '.join(outside) + '.')
-        if messages:
+            messages.append(TITLES_GONE + ', '.join(map(title_label, outside)) + '.')
+        if messages and (disabled or len(outside) >= titles):
             return '\n'.join(messages)
         if state.get('has_database') is not True or not all((kind in media for kind in selected_media)):
-            return 'Aobana returned no results; its library status could not be confirmed.'
-        if iplusone:
-            return 'No i+1 sentence in the selected Aobana corpora.'
-        return 'No matches in the selected Aobana corpora.'
+            messages.append('Aobana returned no results; its library status could not be confirmed.')
+        elif iplusone:
+            messages.append('No i+1 sentence in the selected Aobana corpora.')
+        else:
+            messages.append('No matches in the selected Aobana corpora.')
+        return '\n'.join(messages)
 
     def context(self, row: Dict[str, Any], before: int, after: int) -> Optional[tuple]:
         params = {'rowid': int(row.get('rowid')), 'file': str(row.get('file') or ''), 'q': '', 'media': str(row.get('media_type') or ''), 'before': max(0, int(before)), 'after': max(0, int(after))}
@@ -728,8 +765,15 @@ class AobanaClient:
             content = b''.join(chunks)
             if not content.startswith(b'OggS'):
                 return None
-            clip = NativeClip(content)
-            clip.name = name
+            if _silent_opus(content):
+                self.cuts_failed += bool(name)
+                return None
+            quieter = at_volume(content, self.volume)
+            if quieter is None:
+                self.volume_failed += 1
+                return None
+            clip = NativeClip(quieter)
+            clip.name, clip.volume, clip.source = (name, self.volume, content)
             return clip
 
     def locate(self, pieces: List[str], media: str='') -> List[Dict[str, Any]]:
@@ -1023,7 +1067,7 @@ def held_sentences(field_value: str):
             texts.add(text)
     return (keys, texts)
 
-def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str='', custom: bool=False, audio: bool=False):
+def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str='', custom: bool=False, audio: bool=False, voiced_only: bool=False, quick: bool=False):
     target = _card_text(sentence_html)
     if not target:
         return (None, False)
@@ -1041,11 +1085,16 @@ def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str=
             elif kind == 1:
                 stripped.append(row)
         return exact or stripped
-    hits = matching(client.locate(pieces, media='audio'), 'audio') if audio else []
-    if not hits:
-        hits = matching(client.locate(pieces))
+
+    def ask(media=''):
+        if quick and _absent(client, target, pieces, media or 'subs,epub,manga'):
+            return []
+        return client.locate(pieces, media=media) if media else client.locate(pieces)
+    hits = matching(ask('audio'), 'audio') if audio else []
+    if not hits and (not voiced_only):
+        hits = matching(ask())
     if not hits and custom:
-        hits = _locate_custom(client, target)
+        hits = _locate_custom(client, target, quick)
     if not hits:
         return (None, False)
     hint = field_plain(title_hint)
@@ -1054,15 +1103,34 @@ def locate_sentence(client: 'AobanaClient', sentence_html: str, title_hint: str=
             if field_plain(str(row.get('title') or '')) == hint:
                 return (row, False)
     return (hits[0], len(hits) > 1)
+_ABSENT_ROWS = 200
+_ABSENT_NOT_ASKED = re.compile('[＝<>{}&%]|[A-Za-z]\\s+[A-Za-z]')
 
-def _locate_custom(client: 'AobanaClient', target: str) -> List[Dict[str, Any]]:
+def _absent(client: 'AobanaClient', target: str, pieces: List[str], media: str) -> bool:
+    want = _WS_RE.sub('', target)
+    if len(want) < 5 or _ABSENT_NOT_ASKED.search(target):
+        return False
+    for query, exact in dict.fromkeys(((q, e) for q in (target, *sorted(pieces, key=len, reverse=True)[:2]) for e in (True, False))):
+        rows = client.search(query, exact=exact, media=media, limit=_ABSENT_ROWS)
+        total = getattr(rows, 'global_total', None)
+        if isinstance(total, bool) or not isinstance(total, int):
+            return False
+        if any((_match_kind(want, field_plain(row.get('display_line') or '')) for row in rows)):
+            return False
+        if total > len(rows):
+            return False
+    return True
+
+def _locate_custom(client: 'AobanaClient', target: str, quick: bool=False) -> List[Dict[str, Any]]:
     pieces = [p.strip() for p in _LOCATE_SPLIT_RE.split(target.strip()) if p.strip()]
     if not pieces:
+        return []
+    if quick and _absent(client, target, pieces, 'custom'):
         return []
     want = _WS_RE.sub('', target)
     return [row for row in client.locate(pieces, media='custom') if row.get('media_type') == 'custom' and _match_kind(want, row.get('clean_text'))]
 
-def sentence_window(client: 'AobanaClient', sentence_html: str, title_hint: str, before: int, after: int):
+def sentence_window(client: 'AobanaClient', sentence_html: str, title_hint: str, before: int, after: int, quick: bool=False):
     tagged = extract_sentence_id(sentence_html)
     if tagged is not None:
         row = {'rowid': tagged['rowid'], 'media_type': tagged['media_type'], 'file': ''}
@@ -1075,7 +1143,7 @@ def sentence_window(client: 'AobanaClient', sentence_html: str, title_hint: str,
             want = _WS_RE.sub('', _card_text(sentence_html))
             if text is None or (want and _match_kind(want, text)):
                 return (row, False, got)
-    row, amb = locate_sentence(client, sentence_html, title_hint, custom=tagged is not None and tagged['media_type'] == 'custom', audio=tagged is not None and tagged['media_type'] == 'audio')
+    row, amb = locate_sentence(client, sentence_html, title_hint, custom=tagged is not None and tagged['media_type'] == 'custom', audio=tagged is not None and tagged['media_type'] == 'audio', quick=quick)
     if row is None:
         return (None, False, None)
     return (row, amb, client.context(row, before, after))

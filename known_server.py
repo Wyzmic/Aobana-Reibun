@@ -104,6 +104,8 @@ def _chunks(items: List[int], size: int=500):
         yield items[i:i + size]
 
 def note_types(col, deck_ids: Iterable[Any], subdecks: bool=True) -> Dict[str, Any]:
+    if not isinstance(deck_ids, list) or len(deck_ids) > MAX_DECKS:
+        raise RequestError(400, 'bad_deck')
     ids, missing = _chosen_ids(col, deck_ids, subdecks)
     if not ids:
         return {'note_types': [], 'missing': missing}
@@ -223,6 +225,8 @@ def make_handler(port: int, get_collection: Callable[[], Any], run_on_main: Call
             try:
                 length = int(self.headers.get('Content-Length') or 0)
             except ValueError:
+                raise RequestError(400, 'bad_request')
+            if length < 0:
                 raise RequestError(400, 'bad_request')
             if length > MAX_BODY:
                 raise RequestError(413, 'too_large')
