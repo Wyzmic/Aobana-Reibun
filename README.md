@@ -105,9 +105,13 @@ audiobooks need Aobana 3.2 or later.
   sentence's; when there is none, the field stays empty and the summary says so. Append never
   adds a sentence the note already has. Aobana also offers `Add context`,
   which keeps the sentence already on the card, finds it in your library and puts its context
-  around it. Running it again replaces that context instead of stacking it.
+  around it. Running it again replaces that context instead of stacking it, unless you wrote
+  something of your own into it: then the note is left as it is.
 - Replace clears a chosen image or audio field when the new sentence has no file for it.
   The old file stays in Anki's media folder. A run is one undo step (Edit → Undo Aobana Reibun).
+  Replace does not run while two fields it would write are the same one. When the new
+  image or audio exists but cannot be downloaded or saved, or its volume cannot be changed, the
+  note is left as it was.
 - `If none found`: tick the other sources to try them in turn when the tab's own finds nothing
   for a note, and `⇄` swaps their order. Settings can set it too. Each writes to the fields on its own tab. One summary
   and one undo step for the whole run. The tab's Replace hotkey follows the same order.
@@ -120,7 +124,9 @@ audiobooks need Aobana 3.2 or later.
 - A note whose type lacks one of the chosen fields is left as it was, never partly filled.
 - The summary counts what was written and, when there are any, the notes left alone: skipped,
   already filled (no search sent); skipped, the note type has no field of that name (named);
-  skipped, the note type has none of the fields; found, but nothing to write; deleted during the run.
+  skipped, the note type has none of the fields; found, but nothing to write; deleted or changed
+  during the run; an image or audio that could not be downloaded or saved. A query field with only
+  a picture or a sound in it counts as empty.
 
 Review hotkeys (change them in Settings → General; on a Mac, ⌘ instead of Ctrl):
 - Aobana sentence: `Ctrl+Shift+W` replaces, `Ctrl+Alt+W` appends
@@ -233,7 +239,7 @@ Settings are chosen in the run dialog.
 - **Audiobook sentences and their audio.** With `Audiobooks` ticked, a sentence from an audiobook
   brings its audio: Aobana cuts the sentence out of the book's audio file, and the add-on saves it
   in Anki's media folder as `aobana_book_….ogg`, one file per sentence however often it is picked.
-  Aobana needs ffmpeg on your computer to cut it. Without ffmpeg, when a cut fails, or when the
+  Aobana 3.6 and later bring the ffmpeg that cuts it; an older Aobana needs ffmpeg on your computer. Without ffmpeg, when a cut fails, or when the
   book's audio file is not in Aobana's Audiobooks folder or Audio folders, the note still gets its sentence and the summary says which of the three it was. Unticked, no audiobook
   sentence is picked.
 - **Text, not markup.** A line that quotes Anki's own syntax, `[sound:…]` or `{{c1::…}}`, reaches

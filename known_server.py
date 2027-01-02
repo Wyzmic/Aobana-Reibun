@@ -289,10 +289,18 @@ class _Server(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 LAST_ERROR = ''
+RETRY_S = 5.0
+_RETRY: Optional[threading.Timer] = None
 
 def start(port: int=DEFAULT_PORT, get_collection=None, run_on_main=None) -> bool:
+    return _start(port, get_collection, run_on_main)
+
+def _start(port: int, get_collection, run_on_main, retry: Optional[threading.Timer]=None) -> bool:
     global _SERVER, LAST_ERROR
     with _LOCK:
+        if retry is not None and retry is not _RETRY:
+            return False
+        _drop_retry_locked()
         if _SERVER is not None:
             if _SERVER[2] == port:
                 return True
@@ -302,18 +310,38 @@ def start(port: int=DEFAULT_PORT, get_collection=None, run_on_main=None) -> bool
             server = _Server(('127.0.0.1', port), handler)
         except OSError as error:
             LAST_ERROR = port_taken_message(port)
-            try:
-                from .logger import get_logger
-                get_logger().error('known words: %s (%s)', LAST_ERROR, error)
-            except Exception:
-                pass
+            if retry is None:
+                _log('error', 'known words: %s (%s)', LAST_ERROR, error)
+            _retry_locked(port, get_collection, run_on_main)
             return False
         LAST_ERROR = ''
+        if retry is not None:
+            _log('info', 'known words: port %d is free again, serving', port)
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, name='aobana-reibun-known-words', daemon=True)
         thread.start()
         _SERVER = (server, thread, port)
         return True
+
+def _log(level: str, *said) -> None:
+    try:
+        from .logger import get_logger
+        getattr(get_logger(), level)(*said)
+    except Exception:
+        pass
+
+def _retry_locked(port: int, get_collection, run_on_main) -> None:
+    global _RETRY
+    timer = threading.Timer(RETRY_S, lambda: _start(port, get_collection, run_on_main, timer))
+    timer.daemon = True
+    _RETRY = timer
+    timer.start()
+
+def _drop_retry_locked() -> None:
+    global _RETRY
+    if _RETRY is not None:
+        _RETRY.cancel()
+        _RETRY = None
 
 def port_taken_message(port: int) -> str:
     return 'Port %d is taken by another program, so Aobana cannot read your decks for known words. Choose another port under Known words for Aobana, and set "reibun_port" to it in Aobana\'s config.json.' % port
@@ -330,6 +358,7 @@ def _stop_locked() -> None:
 
 def stop() -> None:
     with _LOCK:
+        _drop_retry_locked()
         _stop_locked()
 
 def running_port() -> Optional[int]:

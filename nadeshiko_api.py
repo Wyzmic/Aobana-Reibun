@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 import requests
 _DOWNLOAD_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36'
-_API_USER_AGENT = 'AobanaReibun/2.1 (+https://nadeshiko.co/docs/api)'
+_API_USER_AGENT = 'AobanaReibun/2.2 (+https://nadeshiko.co/docs/api)'
 _SORT_MODES = frozenset({'RELEVANCE', 'ASC', 'DESC', 'TIME_ASC', 'TIME_DESC', 'RANDOM'})
 _MAX_TAKE = 50
 _MEDIA_PUBLIC_ID_RE = re.compile('^[A-Za-z0-9_-]{12}$')
@@ -233,6 +233,8 @@ class NadeshikoApiClient:
             headers['Authorization'] = self._auth_header
         resp = requests.get(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
+        if not resp.content or str((getattr(resp, 'headers', None) or {}).get('Content-Type', '')).startswith('text/'):
+            raise NadeshikoApiError('The answer was not a media file.')
         return resp.content
 
 def _valid_media_ids(values: Optional[List[str]]) -> List[str]:

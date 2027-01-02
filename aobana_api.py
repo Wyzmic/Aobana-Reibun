@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.parse as urllib_parse
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import requests
@@ -327,6 +328,7 @@ class AobanaClient:
         self.cuts_failed = 0
         self.no_ffmpeg = 0
         self.clips_gone = 0
+        self.clips_lost = 0
         self._outside: Dict[tuple, List[str]] = {}
         self._searching: Optional[Dict[str, Any]] = None
         self._capabilities: Optional[Dict[str, Any]] = None
@@ -728,6 +730,7 @@ class AobanaClient:
     def native_audio(self, row):
         if not row.get('audio'):
             return None
+        said = self.cuts_failed + self.clips_gone
         try:
             with self._request_lock:
                 if row.get('media_type') == 'audio':
@@ -735,6 +738,7 @@ class AobanaClient:
         except AobanaBusy:
             raise
         except Exception as error:
+            self.clips_lost += self.cuts_failed + self.clips_gone == said
             if self.logger:
                 self.logger.error('Aobana native audio missing for row %s: %s' % (row.get('rowid'), error))
         return None
@@ -755,15 +759,18 @@ class AobanaClient:
                 self.clips_gone += 1
             result.raise_for_status()
             if result.status_code != 200 or result.headers.get('Content-Type', '').split(';')[0] != 'audio/ogg':
+                self.clips_lost += 1
                 return None
             chunks, size = ([], 0)
             for chunk in result.iter_content(65536):
                 size += len(chunk)
                 if size > _CLIP_BYTES:
+                    self.clips_lost += 1
                     return None
                 chunks.append(chunk)
             content = b''.join(chunks)
             if not content.startswith(b'OggS'):
+                self.clips_lost += 1
                 return None
             if _silent_opus(content):
                 self.cuts_failed += bool(name)
@@ -884,6 +891,48 @@ def strip_context(field_line: str) -> str:
                 break
     out.append(s[at:])
     return ''.join(out)
+
+def context_windows(field_line: str) -> List[str]:
+    s = str(field_line or '')
+    out, at = ([], 0)
+    for m in _CONTEXT_OPEN_RE.finditer(s):
+        if m.start() < at:
+            continue
+        depth, at, end = (1, len(s), len(s))
+        for t in _SPAN_TOKEN_RE.finditer(s, m.end()):
+            depth += -1 if t.group(0).startswith('</') else 1
+            if depth == 0:
+                end, at = (t.start(), t.end())
+                break
+        out.append(s[m.end():end])
+    return out
+_MEDIA_TAG_RE = re.compile('<(?:img|audio|video|svg|object|iframe|embed|input)\\b|\\[sound:', re.IGNORECASE)
+
+def is_blank(html: str) -> bool:
+    return not field_plain(html) and (not _MEDIA_TAG_RE.search(str(html or '')))
+
+def _bare(html: str) -> str:
+    return _WS_RE.sub('', unicodedata.normalize('NFKC', field_plain(html)))
+
+def only_context(window: str, lines: List[str]) -> bool:
+    if _MEDIA_TAG_RE.search(window):
+        return False
+    text = _bare(window)
+    if not text:
+        return True
+    forms = []
+    for line in lines:
+        whole = _bare(line)
+        forms.append({whole, _bare(strip_speaker_tags(str(line or ''))[0]), re.sub('^\\([^()]*\\)', '', whole)})
+    for start in range(len(forms)):
+        ends = {0}
+        for form in forms[start:]:
+            ends = {at + len(one) for at in ends for one in form if text.startswith(one, at)}
+            if len(text) in ends:
+                return True
+            if not ends:
+                break
+    return False
 
 def split_sounds(field_line: str) -> tuple:
     line = str(field_line or '')

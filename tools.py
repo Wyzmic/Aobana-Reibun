@@ -23,7 +23,7 @@ from .nadeshiko_api import NadeshikoApiClient, NadeshikoApiError, NadeshikoCance
 from . import audio_volume
 from . import immersionkit_api as ik
 from .immersionkit_api import ImmersionKitClient, ImmersionKitError
-from .aobana_api import AobanaBusy, AobanaClient, AobanaError, AobanaNoAnswer, DEFAULT_BASE_URL, NO_ANSWER_MESSAGE, TITLES_GONE, TITLE_MEDIA, IPlusOneRefused, NoKnownWords, ReadingUnfit, own_port_url, render_sentence, context_wrap, field_plain, held_sentences, sentence_key, locate_sentence, sentence_window, split_field_lines, split_sounds, strip_context, plain_text, reading_query, reading_unreadable, card_word, reads_as, strip_book_number, strip_speaker_tags, tag_sentence, title_label, untag_sentence
+from .aobana_api import AobanaBusy, AobanaClient, AobanaError, AobanaNoAnswer, DEFAULT_BASE_URL, NO_ANSWER_MESSAGE, TITLES_GONE, TITLE_MEDIA, IPlusOneRefused, NoKnownWords, ReadingUnfit, own_port_url, render_sentence, context_windows, context_wrap, field_plain, held_sentences, is_blank, only_context, sentence_key, locate_sentence, sentence_window, split_field_lines, split_sounds, strip_context, plain_text, reading_query, reading_unreadable, card_word, reads_as, strip_book_number, strip_speaker_tags, tag_sentence, title_label, untag_sentence
 _NADE_SELECTION_CHOICES = [('Random from pool', 'random'), ('Longest', 'longest'), ('Shortest', 'smallest'), ('Median', 'median'), ('Best match (no variety)', 'none'), ('Random across corpus', 'corpus_random')]
 _SUBS_SELECTION_CHOICES = [('Random from pool', 'random'), ('Longest', 'longest'), ('Shortest', 'smallest'), ('Median', 'median'), ('Best match (no variety)', 'none'), ('Random across all matches', 'corpus_random')]
 _FALLBACK_SWITCH_OF = {key: prefix + '_fallback_enabled' for prefix in ('nadeshiko', 'subs', 'immersionkit') for key in (prefix + '_fallback_pool_size', prefix + '_fallback_min_length', prefix + '_fallback_max_length', prefix + '_fallback_selection') if key != 'immersionkit_fallback_pool_size'}
@@ -91,17 +91,9 @@ def _write_config(data: Dict[str, Any]) -> bool:
         if pkg:
             mw.addonManager.writeConfig(pkg, data)
             return True
-    except Exception:
-        pass
-    try:
-        base_dir = os.path.dirname(__file__)
-        config_path = os.path.join(base_dir, 'config.json')
-        with open(config_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-            f.write('\n')
-        return True
-    except Exception:
-        return False
+    except Exception as exc:
+        get_logger().error('The settings could not be saved: %s', exc)
+    return False
 
 def _user_files_dir() -> str:
     return user_files_dir()
@@ -2009,8 +2001,10 @@ _NO_BOOK_AUDIO = "Audio not added, the audiobook's audio file is not in Aobana's
 _NO_BOOK_AUDIO_PRESS = "Audio not added: the audiobook's audio file is not in Aobana's Audiobooks folder or Audio folders."
 _VOLUME_FAILED = 'Audio not added, its volume could not be changed:'
 _VOLUME_FAILED_PRESS = 'Audio not added: its volume could not be changed.'
-_CLIP_LINES = (_NO_FFMPEG, _CUT_FAILED, _NO_BOOK_AUDIO, _VOLUME_FAILED)
-_CLIP_LINES_PRESS = (_NO_FFMPEG_PRESS, _CUT_FAILED_PRESS, _NO_BOOK_AUDIO_PRESS, _VOLUME_FAILED_PRESS)
+_CLIP_LOST = 'Audio not added, it could not be downloaded from Aobana:'
+_CLIP_LOST_PRESS = 'Audio not added: it could not be downloaded from Aobana.'
+_CLIP_LINES = (_NO_FFMPEG, _CUT_FAILED, _NO_BOOK_AUDIO, _VOLUME_FAILED, _CLIP_LOST)
+_CLIP_LINES_PRESS = (_NO_FFMPEG_PRESS, _CUT_FAILED_PRESS, _NO_BOOK_AUDIO_PRESS, _VOLUME_FAILED_PRESS, _CLIP_LOST_PRESS)
 _BUSY_BATCH = 'Not searched, Aobana is indexing your library:'
 _BUSY_AGAIN = 'Try again when it has finished.'
 _NO_ANSWER_BATCH = 'Not searched, Aobana did not respond in time:'
@@ -2153,6 +2147,16 @@ def _subs_context_html(client, row, before: int, after: int, furigana: bool, bol
     tagged_sentence = tag_sentence(sentence, row.get('rowid'), row.get('media_type', 'subs'))
     return context_wrap(tagged_sentence, got[0], got[1], furigana=furigana, strip_names=strip_names and row.get('media_type') == 'subs', media=row.get('media_type', 'subs'))
 
+class _NotSaved(Exception):
+    pass
+
+def _save_media(col, name: str, data: bytes) -> str:
+    try:
+        return col.media.write_data(name, data)
+    except Exception as exc:
+        get_logger().error('Media could not be saved: %s', exc)
+        raise _NotSaved(str(exc) or type(exc).__name__) from exc
+
 def _subs_rendered(rows, furigana: bool, bold: bool, col=None, logger=None, sounds=None) -> tuple:
     rendered = []
     titles = []
@@ -2166,16 +2170,12 @@ def _subs_rendered(rows, furigana: bool, bold: bool, col=None, logger=None, soun
         before, after = row.get('_context_audio') or ([], [])
         clips = list(before) + ([row['_native_audio']] if row.get('_native_audio') else []) + list(after)
         if col is not None and clips:
-            try:
-                for content in clips:
-                    tag = '[sound:%s]' % col.media.write_data(_clip_file(content)[0], content)
-                    if sounds is None:
-                        one += tag
-                    else:
-                        sounds.append(tag)
-            except Exception as error:
-                if logger:
-                    logger.error('Aobana native audio could not be saved: %s' % error)
+            for content in clips:
+                tag = '[sound:%s]' % _save_media(col, _clip_file(content)[0], content)
+                if sounds is None:
+                    one += tag
+                else:
+                    sounds.append(tag)
         rendered.append(one)
         titles.append(str(row.get('title') or '').strip())
     return ('<br>'.join(rendered), '<br>'.join((t for t in titles if t)))
@@ -2199,7 +2199,7 @@ def _subs_write_page_images(col, note, field: str, images: List[bytes], rowids: 
     tags = []
     for content, rowid in zip(images, rowids):
         name = ensure_media_filename_safe('aobana_manga_%d%s' % (int(rowid), _image_extension_from_bytes(content)))
-        tags.append('<img src="%s">' % col.media.write_data(name, content))
+        tags.append('<img src="%s">' % _save_media(col, name, content))
     html = ''.join(tags)
     note[field] = cur + html if append and cur and (not replace) else html
     return True
@@ -2214,8 +2214,8 @@ def _keep_port(cfg: Dict[str, Any], url: str) -> None:
     def save() -> None:
         data = _read_config()
         data['subs_base_url'] = url
-        _write_config(data)
-        get_logger().info('Kept port %s as the Aobana URL' % url.rsplit(':', 1)[-1])
+        if _write_config(data):
+            get_logger().info('Kept port %s as the Aobana URL' % url.rsplit(':', 1)[-1])
     on_main = getattr(getattr(mw, 'taskman', None), 'run_on_main', None)
     if callable(on_main):
         on_main(save)
@@ -2239,12 +2239,15 @@ def _subs_with_clip(rows, cfg: Dict[str, Any]):
 
 def _clip_misses(client) -> tuple:
     no_ffmpeg = _client_count(client, 'no_ffmpeg')
-    return (no_ffmpeg, _client_count(client, 'cuts_failed') - no_ffmpeg, _client_count(client, 'clips_gone'), _client_count(client, 'volume_failed'))
+    return (no_ffmpeg, _client_count(client, 'cuts_failed') - no_ffmpeg, _client_count(client, 'clips_gone'), _client_count(client, 'volume_failed'), _client_count(client, 'clips_lost'))
 
 def _clips_missed(client, before: tuple, rows=()) -> tuple:
     now = _clip_misses(client)
     bookless = any((row.get('media_type') == 'audio' and (not row.get('audio')) for row in rows or ()))
-    return (now[0] > before[0], now[1] > before[1], now[2] > before[2] or bookless, now[3] > before[3])
+    return tuple((n > b or (i == 2 and bookless) for i, (n, b) in enumerate(zip(now, before))))
+
+def _clip_failed(client, before: tuple) -> bool:
+    return any(_clips_missed(client, before)[3:])
 
 def _clip_file(content: bytes, held: str='') -> tuple:
     import hashlib
@@ -2258,6 +2261,15 @@ def _clip_file(content: bytes, held: str='') -> tuple:
 
 def _clip_tag(content: bytes, held: str='') -> str:
     return '[sound:%s]' % _clip_file(content, held)[0]
+
+def _only_old_context(client, row, line: str, got) -> bool:
+    windows = context_windows(line)
+    if all((only_context(window, got[0]) for window in windows)):
+        return True
+    rows, reason = (getattr(client, 'context_rows', None), getattr(client, 'context_missing_reason', ''))
+    wide = client.context(row, _SUBS_CONTEXT_CAP, _SUBS_CONTEXT_CAP)
+    client.context_rows, client.context_missing_reason = (rows, reason)
+    return wide is not None and all((only_context(window, wide[0]) for window in windows))
 
 def _window_clips(client, got, media: str):
     window = getattr(client, 'context_rows', None)
@@ -2317,13 +2329,17 @@ def _subs_fetch_native_audio(client, rows, logger, context_audio=False):
     if not callable(fetch):
         return
     for row in rows:
+        before = _clip_misses(client)
         if row.get('media_type') in _CLIP_MEDIA and row.get('audio'):
             row['_native_audio'] = fetch(row)
+            row['_clip_lost'] = not row['_native_audio'] and _clip_failed(client, before)
             if not row['_native_audio'] and logger:
                 logger.error('Aobana native audio missing for row %s' % row.get('rowid'))
         near = row.get('_context_rows')
         if context_audio and near:
             row['_context_audio'] = tuple(([clip for clip in (fetch(r) for r in side if r.get('audio')) if clip] for side in near))
+        if not row.get('audio') and (not any(row.get('_context_audio') or ())):
+            row['_clip_lost'] = _clip_failed(client, before)
 
 def _save_note(col, note) -> None:
     _add_tags(note, _UNDO.tags)
@@ -2347,7 +2363,7 @@ _FILLED_RE = re.compile('(?:\\[sound:|\\bsrc=["\\\']?)(?:aobana_(?:book|custom)_
 def _tag_earlier(col, nids, skipped: Dict[str, Any]) -> None:
     if not _UNDO.tags:
         return
-    written = {getattr(note, 'id', None) for note in _UNDO.pending}
+    written = {getattr(note, 'id', None) for note in _UNDO.pending + [note for note, _before in _UNDO.held]}
     for nid in nids:
         note = None if nid in written else _live_note(col, nid)
         if note is None or not _lacks_tags(note, _UNDO.tags):
@@ -2362,7 +2378,43 @@ def _tag_only(self, nids, skipped: Dict[str, Any]) -> None:
     if skipped.get('tagged'):
         _refresh_after_batch(self.mw, self.browser)
 
+def _values(note) -> Dict[str, str]:
+    return {name: note[name] for name in note.keys()}
+
+def _held_back(col, notes) -> List[tuple]:
+    out = []
+    for note in notes:
+        now = _live_note(col, getattr(note, 'id', None))
+        out.append((note, None if now is None or now is note else _values(now)))
+    return out
+
+def _still_ours(col, note, before):
+    if before is None:
+        return note
+    now = _live_note(col, note.id)
+    if now is None or list(now.keys()) != list(before):
+        return None
+    ours = {name: value for name, value in _values(note).items() if value != before[name]}
+    if any((now[name] != before[name] for name in ours)):
+        return None
+    for name, value in ours.items():
+        now[name] = value
+    _add_tags(now, [str(tag) for tag in getattr(note, 'tags', None) or []])
+    return now
+
 def _write_batch(col, notes) -> None:
+    try:
+        _write_notes(col, notes)
+        return
+    except Exception as exc:
+        get_logger().error('The batch could not be written: %s', exc)
+    for note in notes:
+        try:
+            _write_notes(col, [note])
+        except Exception as exc:
+            _UNDO.refused.append(str(exc) or type(exc).__name__)
+
+def _write_notes(col, notes) -> None:
     if not notes:
         return
     update_notes = getattr(col, 'update_notes', None)
@@ -2380,7 +2432,7 @@ def _write_batch(col, notes) -> None:
         finally:
             if _UNDO.merge is not None:
                 _UNDO.merge()
-_UNDO = types.SimpleNamespace(begin=None, merge=None, pending=None, tags=[])
+_UNDO = types.SimpleNamespace(begin=None, merge=None, pending=None, tags=[], held=[], refused=[], changed=0)
 
 @contextmanager
 def _batch_undo(mw):
@@ -2393,8 +2445,9 @@ def _batch_undo(mw):
             yield
         finally:
             mine, _UNDO.pending = (_UNDO.pending, outer)
-            _write_batch(col, mine)
+            _UNDO.held.extend(_held_back(col, mine))
         return
+    _UNDO.held, _UNDO.refused, _UNDO.changed = ([], [], 0)
     add = getattr(col, 'add_custom_undo_entry', None)
     merge = getattr(col, 'merge_undo_entries', None)
     opened: List[Any] = []
@@ -2405,7 +2458,11 @@ def _batch_undo(mw):
 
     def merge_now() -> None:
         if opened:
-            merge(opened[0])
+            try:
+                merge(opened[0])
+            except Exception as exc:
+                opened.clear()
+                get_logger().error("The run's undo steps could not be joined: %s", exc)
     usable = callable(add) and callable(merge)
     _UNDO.begin = begin if usable else None
     _UNDO.merge = merge_now if usable else None
@@ -2414,7 +2471,9 @@ def _batch_undo(mw):
     finally:
         mine, _UNDO.pending = (_UNDO.pending, None)
         try:
-            _write_batch(col, mine)
+            held = [_still_ours(col, note, before) for note, before in _UNDO.held]
+            _UNDO.changed, _UNDO.held = (held.count(None), [])
+            _write_batch(col, [note for note in held if note is not None] + mine)
         finally:
             _UNDO.begin = None
             _UNDO.merge = None
@@ -2422,6 +2481,7 @@ def _batch_undo(mw):
                 refresh = getattr(mw, 'update_undo_actions', None)
                 if callable(refresh):
                     refresh()
+_KEPT_PRESS = 'The card was left as it was. '
 
 def _clear_missing_media(note, field: str, replace: bool) -> bool:
     if replace and field and (field in note) and note[field]:
@@ -2769,6 +2829,8 @@ def _hotkey_search(label: str, fetch, apply, poll=None, cancel=None, on_error=No
 def _hotkey_save(mw_, col, note) -> None:
     with _batch_undo(mw_):
         _save_note(col, note)
+    if _UNDO.refused:
+        raise RuntimeError(_UNDO.refused[0])
 
 def _hotkey_note(mw_, nid):
     col = getattr(mw_, 'col', None)
@@ -2777,6 +2839,7 @@ def _hotkey_note(mw_, nid):
     try:
         return (col, col.get_note(nid))
     except Exception:
+        showInfo('Nothing was updated. The note was deleted during the search.')
         return (col, None)
 
 def _run_left_text(done_elapsed: float, count: int, total: int, since_done: float=0.0, note_left: Optional[float]=None) -> str:
@@ -2909,22 +2972,28 @@ def _run_chain(self, chain: List[str], nids, query_field, target_field, replace)
     runners = {_PROVIDER_NADESHIKO: lambda ids, out: _run_nadeshiko_batch(self, ids, query_field, target_field, replace, chain=out), _PROVIDER_SUBS: lambda ids, out: _run_subs_batch(self, ids, query_field, replace, chain=out), _PROVIDER_IMMERSIONKIT: lambda ids, out: _run_immersionkit_batch(self, ids, query_field, replace, chain=out)}
     pending = list(nids)
     parts: List[str] = []
-    with _batch_undo(self.mw):
-        for i, name in enumerate(chain):
-            if not pending:
-                break
-            out: Dict[str, Any] = {'msg': '', 'missed': [], 'cancelled': False}
-            if i:
-                out['reading_field'] = _own_reading_field(self, name)
-            runners[name](pending, out)
-            head = name if i == 0 else 'Then %s, for %d note%s with no result yet' % (name, len(pending), '' if len(pending) == 1 else 's')
-            parts.append(head + '\n' + out['msg'])
-            if out['cancelled']:
-                break
-            pending = out['missed']
-    _refresh_after_batch(self.mw, self.browser)
+    try:
+        with _batch_undo(self.mw):
+            for i, name in enumerate(chain):
+                if not pending:
+                    break
+                out: Dict[str, Any] = {'msg': '', 'missed': [], 'cancelled': False}
+                if i:
+                    out['reading_field'] = _own_reading_field(self, name)
+                runners[name](pending, out)
+                head = name if i == 0 else 'Then %s, for %d note%s with no result yet' % (name, len(pending), '' if len(pending) == 1 else 's')
+                parts.append(head + '\n' + out['msg'])
+                if out['cancelled']:
+                    break
+                pending = out['missed']
+    finally:
+        _refresh_after_batch(self.mw, self.browser)
     if pending and (not out['cancelled']) and (len(parts) == len(chain)):
         parts.append('Nothing found in any source: %d' % len(pending))
+    if _UNDO.changed:
+        parts.append('Not updated after all, changed or deleted during the run: %d' % _UNDO.changed)
+    if _UNDO.refused:
+        parts.append('%s %d\n%s' % (_NOT_WRITTEN_LINE, len(_UNDO.refused), _UNDO.refused[0]))
     _subs_show_summary('\n\n'.join(parts), self)
 
 def _subs_show_summary(msg: str, parent=None) -> None:
@@ -3111,9 +3180,14 @@ def _nothing_to_fill(note, fields, fill_mode: str) -> Optional[str]:
     present = [f for f in fields if f and f in note]
     if not present:
         return 'no_fields'
-    if fill_mode == 'skip' and all((str(note[f] or '').strip() for f in present)):
+    if fill_mode == 'skip' and (not any((is_blank(note[f]) for f in present))):
         return 'filled'
     return None
+
+def _empty_blanks(note, fields) -> None:
+    for field in fields:
+        if field and field in note and note[field] and is_blank(note[field]):
+            note[field] = ''
 
 def _own_lines(note, sent_field: str, fill_mode: str) -> List[str]:
     if fill_mode != 'skip' or not sent_field or sent_field not in note:
@@ -3121,7 +3195,7 @@ def _own_lines(note, sent_field: str, fill_mode: str) -> List[str]:
     return [line for line in split_field_lines(note[sent_field]) if field_plain(strip_context(line))]
 
 def _count_left(note, own, fields, skipped: Dict[str, Any]) -> None:
-    if own and any((f and f in note and (not str(note[f] or '').strip()) for f in fields)):
+    if own and any((f and f in note and is_blank(note[f]) for f in fields)):
         skipped['own_left'] = skipped.get('own_left', 0) + 1
 
 def _same_text(html: str) -> str:
@@ -3172,6 +3246,28 @@ _BAD_READING_PRESS = 'The Reading field could not be read. Write the reading in 
 _NO_READING_PRESS = 'No %s sentence with the word read %s.'
 _OWN_LEFT_LINE = 'Left empty, nothing found for the sentence already on the note'
 _TAGGED_LINE = 'Tagged, filled by an earlier run'
+_NOT_SAVED_LINE = 'Left as they were, Anki could not save the new image or audio:'
+_NOT_WRITTEN_LINE = 'Not updated, an error on the note:'
+_CHANGED_LINE = 'Left as they were, changed during the run:'
+_KEPT_LINE = 'Left as they were, the new image or audio could not be added:'
+_REQ_LOST_LINE = 'Left as they were, the image or audio could not be downloaded (%s is on):'
+_CONTEXT_OWN_LINE = 'Left as it was, the context around the sentence holds text Aobana does not have there:'
+
+@contextmanager
+def _one_note(skipped: Dict[str, Any], logger, q: str):
+    try:
+        yield
+    except _NotSaved as exc:
+        skipped.setdefault('unsaved', []).append(str(exc))
+    except Exception as exc:
+        logger.error(f"The note of '{q}' was not updated: {exc}")
+        skipped.setdefault('bad', []).append(str(exc) or type(exc).__name__)
+
+def _refused(skipped: Dict[str, Any]) -> int:
+    if _UNDO.pending is not None:
+        return 0
+    skipped.setdefault('bad', []).extend(_UNDO.refused)
+    return len(_UNDO.refused)
 
 def _skipped_lines(skipped: Dict[str, Any], deleted: int=0, unwritten: int=0) -> str:
     msg = _skip_lines(skipped['filled'], skipped['no_fields'], deleted, unwritten, skipped['reading'], skipped.get('missing', 0), skipped.get('lacking', ()))
@@ -3179,6 +3275,13 @@ def _skipped_lines(skipped: Dict[str, Any], deleted: int=0, unwritten: int=0) ->
         msg += f"\n{_OWN_LEFT_LINE}: {skipped['own_left']}"
     if skipped.get('tagged'):
         msg += f"\n{_TAGGED_LINE}: {skipped['tagged']}"
+    if skipped.get('changed'):
+        msg += f"\n{_CHANGED_LINE} {skipped['changed']}"
+    if skipped.get('kept'):
+        msg += f"\n{_KEPT_LINE} {skipped['kept']}"
+    for line, key in ((_NOT_SAVED_LINE, 'unsaved'), (_NOT_WRITTEN_LINE, 'bad')):
+        if skipped.get(key):
+            msg += f'\n{line} {len(skipped[key])}\n{skipped[key][0]}'
     return msg
 
 def _skip_lines(filled: int, no_fields: int, deleted: int, unwritten: int, bad_reading: int=0, missing: int=0, lacking=()) -> str:
@@ -3256,11 +3359,14 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
-        note = col.get_note(nid)
+        note = _live_note(col, nid)
+        if note is None:
+            deleted += 1
+            continue
         if _lacks(note, (query_field, reading_field, sent_field, img_field, aud_field, trans_field), skipped):
             continue
         q = get_field_value(note, query_field)
-        if not q:
+        if not q or (not card_word(q)[0] and (not _own_lines(note, sent_field, fill_mode))):
             empty_queries += 1
             continue
         why = _nothing_to_fill(note, (sent_field, img_field, aud_field, trans_field), fill_mode)
@@ -3272,7 +3378,7 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
             tasks.append((nid, q, q, None, ''))
             continue
         held = None
-        if _append_mode and sent_field in note and note[sent_field].strip():
+        if _append_mode and sent_field in note and (not is_blank(note[sent_field])):
             held = {field_plain(strip_context(line)) for line in split_field_lines(note[sent_field])}
         reading_html = _note_reading(note, reading_field, query_field)
         if reading_unreadable(reading_html, q):
@@ -3284,11 +3390,13 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         if empty_queries:
             self.logger.info(f"Skipped {empty_queries} {('note with an empty query field' if empty_queries == 1 else 'notes with empty query fields')}.")
         _tag_only(self, nids, skipped)
-        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
+        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped, deleted), parent=self)
         return
     stop = threading.Event()
     fatal_error: List[str] = []
     reset_quota()
+    require_media = bool(self.cfg.get('nadeshiko_require_media', False))
+    req_lost = 0
     download_errors = []
 
     def fetch_nade(task):
@@ -3314,6 +3422,8 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                     return None
                 try:
                     return client.download(url)
+                except NadeshikoCancelled:
+                    raise
                 except Exception as exc:
                     download_errors.append((nid, str(exc)))
                     return None
@@ -3341,7 +3451,9 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
     cancelled = _run_with_progress(self, 'Nadeshiko', len(tasks), work, stop, lambda: len(kept))
     results = kept.snapshot()
     not_searched = len(tasks) - len(results)
-    nade_media_errors += len(download_errors)
+    failed = {nid for nid, _error in download_errors}
+    lost = failed if require_media else set()
+    nade_media_errors += sum((1 for nid, _error in download_errors if nid not in lost))
     found = {r[0] for r in results}
     missed = [] if cancelled else [t[0] for t in tasks if t[0] not in found]
     with _batch_undo(self.mw):
@@ -3364,71 +3476,88 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
                 else:
                     nade_no_result += 1
                 continue
-            note = _live_note(col, nid)
-            if note is None:
-                deleted += 1
-                continue
-            note_changed = False
-            if not img_bytes:
-                note_changed = _clear_missing_media(note, img_field, replace) or note_changed
-            if aud_bytes and aud_field in note and (replace or _append_mode or (not note[aud_field])):
-                aud_bytes = audio_volume.at_volume(aud_bytes, volume)
-                volume_failed += aud_bytes is None
-            if not aud_bytes:
-                note_changed = _clear_missing_media(note, aud_field, replace) or note_changed
-            changed_sentence = False
-            if sent_field in note:
-                if replace:
-                    note[sent_field] = _postprocess_sentence(text)
-                    changed_sentence = True
-                elif _append_mode and note[sent_field]:
-                    note[sent_field] = note[sent_field] + '<br>' + _postprocess_sentence(text)
-                    changed_sentence = True
-                elif not note[sent_field]:
-                    note[sent_field] = _postprocess_sentence(text)
-                    changed_sentence = True
-            translation = _nade_translation(segment, trans_lang)
-            if trans_field and trans_field != sent_field and (trans_field in note) and translation:
-                if replace or not note[trans_field]:
-                    note[trans_field] = translation
-                    changed_sentence = True
-                elif _append_mode:
-                    note[trans_field] = note[trans_field] + '<br>' + translation
-                    changed_sentence = True
-            if img_bytes and img_field in note:
-                try:
-                    tail = 'nade_%s%s' % (nid, _image_extension_from_bytes(img_bytes))
-                    media_name_img = media.write_data(ensure_media_filename_safe(tail), img_bytes)
-                    if _append_mode and note[img_field] and (not replace):
-                        note[img_field] += f'<img src="{media_name_img}">'
-                        note_changed = True
-                    elif add_image_to_note(note, img_field, media_name_img, replace=replace):
-                        note_changed = True
-                except Exception as e:
-                    nade_media_errors += 1
-                    self.logger.error(f"Nadeshiko image save failed for '{q}': {e}")
-            if aud_bytes and aud_field in note:
-                try:
-                    tail = audio_volume.named(f'nade_{nid}.mp3', volume)
-                    media_name_aud = media.write_data(ensure_media_filename_safe(tail), aud_bytes)
-                    if _append_mode and note[aud_field] and (not replace):
-                        note[aud_field] += f'[sound:{media_name_aud}]'
-                        note_changed = True
-                    elif add_audio_to_note(note, aud_field, media_name_aud, replace=replace):
-                        note_changed = True
-                except Exception as e:
-                    nade_media_errors += 1
-                    self.logger.error(f"Nadeshiko audio save failed for '{q}': {e}")
-            _count_left(note, own[nid], (img_field, aud_field), skipped)
-            if changed_sentence or note_changed:
-                _save_note(col, note)
-                updated += 1
-            elif own[nid]:
+            if nid in lost:
+                req_lost += 1
                 missed.append(nid)
-            else:
-                unwritten += 1
+                continue
+            if replace and nid in failed:
+                skipped['kept'] = skipped.get('kept', 0) + 1
+                missed.append(nid)
+                continue
+            with _one_note(skipped, self.logger, q):
+                note = _live_note(col, nid)
+                if note is None:
+                    deleted += 1
+                    continue
+                if _lacks(note, (sent_field, img_field, aud_field, trans_field), skipped):
+                    continue
+                _empty_blanks(note, (sent_field, img_field, aud_field, trans_field))
+
+                def save(name, data):
+                    nonlocal nade_media_errors
+                    try:
+                        return _save_media(col, ensure_media_filename_safe(name), data)
+                    except _NotSaved:
+                        if replace or require_media:
+                            raise
+                        nade_media_errors += 1
+                        return None
+                note_changed = False
+                if aud_bytes and (replace or _append_mode or (not note[aud_field])):
+                    aud_bytes = audio_volume.at_volume(aud_bytes, volume)
+                    volume_failed += aud_bytes is None
+                    if aud_bytes is None and (replace or require_media):
+                        skipped['kept'] = skipped.get('kept', 0) + 1
+                        missed.append(nid)
+                        continue
+                img_name = save('nade_%s%s' % (nid, _image_extension_from_bytes(img_bytes)), img_bytes) if img_bytes else None
+                aud_name = save(audio_volume.named(f'nade_{nid}.mp3', volume), aud_bytes) if aud_bytes else None
+                if not img_bytes:
+                    note_changed = _clear_missing_media(note, img_field, replace) or note_changed
+                if not aud_bytes:
+                    note_changed = _clear_missing_media(note, aud_field, replace) or note_changed
+                changed_sentence = False
+                if sent_field in note:
+                    if replace:
+                        note[sent_field] = _postprocess_sentence(text)
+                        changed_sentence = True
+                    elif _append_mode and note[sent_field]:
+                        note[sent_field] = note[sent_field] + '<br>' + _postprocess_sentence(text)
+                        changed_sentence = True
+                    elif not note[sent_field]:
+                        note[sent_field] = _postprocess_sentence(text)
+                        changed_sentence = True
+                translation = _nade_translation(segment, trans_lang)
+                if trans_field and trans_field != sent_field and (trans_field in note) and translation:
+                    if replace or not note[trans_field]:
+                        note[trans_field] = translation
+                        changed_sentence = True
+                    elif _append_mode:
+                        note[trans_field] = note[trans_field] + '<br>' + translation
+                        changed_sentence = True
+                if img_name:
+                    if _append_mode and note[img_field] and (not replace):
+                        note[img_field] += f'<img src="{img_name}">'
+                        note_changed = True
+                    elif add_image_to_note(note, img_field, img_name, replace=replace):
+                        note_changed = True
+                if aud_name:
+                    if _append_mode and note[aud_field] and (not replace):
+                        note[aud_field] += f'[sound:{aud_name}]'
+                        note_changed = True
+                    elif add_audio_to_note(note, aud_field, aud_name, replace=replace):
+                        note_changed = True
+                _count_left(note, own[nid], (img_field, aud_field), skipped)
+                if changed_sentence or note_changed:
+                    _save_note(col, note)
+                    updated += 1
+                elif own[nid]:
+                    missed.append(nid)
+                else:
+                    unwritten += 1
         if not cancelled:
             _tag_earlier(col, nids, skipped)
+    updated -= _refused(skipped)
     msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
     if empty_queries:
         msg += f'\nSkipped empty: {empty_queries}'
@@ -3439,6 +3568,8 @@ def _run_nadeshiko_batch(self, nids, query_field, target_field, replace, chain=N
         msg += f'\n{_NO_READING_LINE}: {nade_no_reading}'
     if nade_no_media > 0:
         msg += f'\nNo sentence with image and audio (Req. Image & Audio is on): {nade_no_media}'
+    if req_lost > 0:
+        msg += f"\n{_REQ_LOST_LINE % 'Req. Image & Audio'} {req_lost}"
     if nade_media_errors > 0:
         msg += f'\nMedia download or save errors: {nade_media_errors}'
     if volume_failed > 0:
@@ -3459,6 +3590,9 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
     no_result = 0
     updated = 0
     errors = 0
+    first_error = ''
+    media_errors = 0
+    context_own = 0
     busy = 0
     no_answer = 0
     try:
@@ -3529,13 +3663,18 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
     clips_missed = [0] * len(_CLIP_LINES)
     skipped = {'filled': 0, 'no_fields': 0, 'reading': 0}
     own: Dict[int, tuple] = {}
+    as_read: Dict[int, tuple] = {}
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
-        note = col.get_note(nid)
+        note = _live_note(col, nid)
+        if note is None:
+            deleted += 1
+            continue
         if _lacks(note, (sent_field, source_field, image_field, audio_field), skipped):
             continue
-        if fill_mode == 'context' and note[sent_field].strip():
+        if fill_mode == 'context' and (not is_blank(note[sent_field])):
+            as_read[nid] = (note[sent_field], note[audio_field] if audio_field else None)
             hints = split_field_lines(note[source_field]) if source_field else []
             audio_now = note[audio_field] if audio_field else None
             tasks.append((nid, '', '', (split_field_lines(note[sent_field]), hints, audio_now), None))
@@ -3543,7 +3682,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if _lacks(note, (query_field, reading_field), skipped):
             continue
         q = get_field_value(note, query_field)
-        if not q:
+        if not q or (not card_word(q)[0] and (not _own_lines(note, sent_field, fill_mode))):
             empty_queries += 1
             continue
         why = _nothing_to_fill(note, (sent_field, source_field, image_field, audio_field), fill_mode)
@@ -3552,11 +3691,11 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
             continue
         lines = _own_lines(note, sent_field, fill_mode)
         if lines:
-            own[nid] = (lines, split_field_lines(note[source_field]) if source_field else [], {name for name, field in (('audio', audio_field), ('source', source_field), ('image', image_field)) if field and (not note[field].strip())})
+            own[nid] = (lines, split_field_lines(note[source_field]) if source_field else [], {name for name, field in (('audio', audio_field), ('source', source_field), ('image', image_field)) if field and is_blank(note[field])})
             tasks.append((nid, q, '', None, None))
             continue
         held = None
-        if fill_mode == 'append' and sent_field in note and note[sent_field].strip():
+        if fill_mode == 'append' and sent_field in note and (not is_blank(note[sent_field])):
             held = held_sentences(note[sent_field])
         reading = get_field_value(note, reading_field) if reading_field and reading_field != query_field else ''
         if not iplusone and reading_unreadable(reading, q):
@@ -3567,7 +3706,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if empty_queries:
             self.logger.info(f"Skipped {empty_queries} {('note with an empty query field' if empty_queries == 1 else 'notes with empty query fields')}.")
         _tag_only(self, nids, skipped)
-        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
+        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped, deleted), parent=self)
         return
     client = _subs_make_client(self.cfg, self.logger)
     stop = threading.Event()
@@ -3598,6 +3737,10 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                         bump(tally, 'context_outside_window')
                     else:
                         bump(tally, 'context_missing')
+                    out.append(line)
+                    continue
+                if not _only_old_context(client, row, line, got):
+                    bump(tally, 'context_own')
                     out.append(line)
                     continue
                 tagged_bare = tag_sentence(untag_sentence(bare), row['rowid'], row.get('media_type', 'subs'))
@@ -3710,9 +3853,11 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         with _batch_undo(self.mw):
             for nid, q, rows, err, rewritten, tally in results:
                 repeats += tally.get('repeats', 0)
-                context_added += tally.get('context_added', 0)
+                if rewritten is None:
+                    context_added += tally.get('context_added', 0)
                 context_missing += tally.get('context_missing', 0)
                 context_outside_window += tally.get('context_outside_window', 0)
+                context_own += tally.get('context_own', 0)
                 not_found += tally.get('not_found', 0)
                 ambiguous += tally.get('ambiguous', 0)
                 lost_custom += bool(tally.get('lost_custom'))
@@ -3730,24 +3875,32 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                         no_answer += 1
                     else:
                         errors += 1
+                        first_error = first_error or err
                     missed.append(nid)
                     continue
                 if rewritten is not None:
                     text, audio_html, media = rewritten
-                    note = _live_note(col, nid)
-                    if note is None:
-                        deleted += 1
-                        continue
-                    changed = text != note[sent_field]
-                    note[sent_field] = text
-                    if audio_html is not None and audio_field in note and (audio_html != note[audio_field]):
-                        note[audio_field] = audio_html
-                        changed = True
-                    if changed:
+                    with _one_note(skipped, self.logger, nid):
+                        note = _live_note(col, nid)
+                        if note is None:
+                            deleted += 1
+                            continue
+                        if _lacks(note, (sent_field, audio_field), skipped):
+                            continue
+                        sent_was, audio_was = as_read[nid]
+                        if text == sent_was and audio_html == audio_was:
+                            continue
+                        if note[sent_field] != sent_was or (audio_field and note[audio_field] != audio_was):
+                            skipped['changed'] = skipped.get('changed', 0) + 1
+                            continue
                         for name, content in media.items():
-                            col.media.write_data(name, content)
+                            _save_media(col, name, content)
+                        note[sent_field] = text
+                        if audio_field:
+                            note[audio_field] = audio_html
                         _save_note(col, note)
                         updated += 1
+                        context_added += tally.get('context_added', 0)
                     continue
                 if not rows and nid in own:
                     skipped['own_left'] = skipped.get('own_left', 0) + 1
@@ -3776,57 +3929,79 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
                     no_result += 1
                     missed.append(nid)
                     continue
-                note = _live_note(col, nid)
-                if note is None:
-                    deleted += 1
-                    continue
-                sounds = [] if audio_field and audio_field in note else None
-                text, title = _subs_rendered(rows, furigana, bold, col, self.logger, sounds)
-                changed = False
-                if sent_field and sent_field in note:
-                    if replace:
-                        note[sent_field] = text
-                        changed = True
-                    elif _append_mode and note[sent_field]:
-                        note[sent_field] = note[sent_field] + '<br>' + text
-                        changed = True
-                    elif not note[sent_field]:
-                        note[sent_field] = text
-                        changed = True
-                if source_field and title and (source_field in note):
-                    if replace:
-                        note[source_field] = title
-                        changed = True
-                    elif _append_mode and note[source_field]:
-                        note[source_field] = note[source_field] + '<br>' + title
-                        changed = True
-                    elif not note[source_field]:
-                        note[source_field] = title
-                        changed = True
-                if sounds is not None:
-                    if sounds:
-                        changed = _subs_write_sounds(note, audio_field, sounds, replace, _append_mode) or changed
-                    else:
-                        changed = _clear_missing_media(note, audio_field, replace) or changed
-                manga = [row for row in rows if _subs_is_manga(row)]
-                if not any((row.get('_page_image') for row in manga)):
-                    changed = _clear_missing_media(note, image_field, replace) or changed
-                if image_field and image_field in note and manga:
-                    found = [row for row in manga if row.get('_page_image')]
-                    images_missing += len(manga) - len(found)
-                    if _subs_write_page_images(col, note, image_field, [r['_page_image'] for r in found], [r.get('rowid') for r in found], replace=replace, append=_append_mode):
-                        images_added += len(found)
-                        changed = True
-                _count_left(note, own.get(nid), (audio_field,) if audio_field or changed else (image_field, source_field), skipped)
-                if changed:
-                    _save_note(col, note)
-                    updated += 1
-                elif nid in own:
+                if replace and any((row.get('_clip_lost') for row in rows)):
+                    skipped['kept'] = skipped.get('kept', 0) + 1
+                    context_added -= tally.get('context_added', 0)
                     missed.append(nid)
-                else:
-                    unwritten += 1
+                    continue
+                with _one_note(skipped, self.logger, q):
+                    note = _live_note(col, nid)
+                    if note is None:
+                        deleted += 1
+                        continue
+                    chosen = (sent_field, source_field, image_field, audio_field)
+                    if _lacks(note, chosen, skipped):
+                        continue
+                    _empty_blanks(note, chosen)
+                    sounds = [] if audio_field else None
+                    try:
+                        text, title = _subs_rendered(rows, furigana, bold, col, self.logger, sounds)
+                    except _NotSaved:
+                        if replace or require_audio:
+                            raise
+                        media_errors += 1
+                        sounds = None
+                    changed = False
+                    if sent_field and sent_field in note:
+                        if replace:
+                            note[sent_field] = text
+                            changed = True
+                        elif _append_mode and note[sent_field]:
+                            note[sent_field] = note[sent_field] + '<br>' + text
+                            changed = True
+                        elif not note[sent_field]:
+                            note[sent_field] = text
+                            changed = True
+                    if source_field and title and (source_field in note):
+                        if replace:
+                            note[source_field] = title
+                            changed = True
+                        elif _append_mode and note[source_field]:
+                            note[source_field] = note[source_field] + '<br>' + title
+                            changed = True
+                        elif not note[source_field]:
+                            note[source_field] = title
+                            changed = True
+                    if sounds is not None:
+                        if sounds:
+                            changed = _subs_write_sounds(note, audio_field, sounds, replace, _append_mode) or changed
+                        else:
+                            changed = _clear_missing_media(note, audio_field, replace) or changed
+                    manga = [row for row in rows if _subs_is_manga(row)]
+                    if not any((row.get('_page_image') for row in manga)):
+                        changed = _clear_missing_media(note, image_field, replace) or changed
+                    if image_field and manga:
+                        found = [row for row in manga if row.get('_page_image')]
+                        images_missing += len(manga) - len(found)
+                        try:
+                            if _subs_write_page_images(col, note, image_field, [r['_page_image'] for r in found], [r.get('rowid') for r in found], replace=replace, append=_append_mode):
+                                images_added += len(found)
+                                changed = True
+                        except _NotSaved:
+                            if replace:
+                                raise
+                            media_errors += 1
+                    _count_left(note, own.get(nid), (audio_field,) if audio_field or changed else (image_field, source_field), skipped)
+                    if changed:
+                        _save_note(col, note)
+                        updated += 1
+                    elif nid in own:
+                        missed.append(nid)
+                    else:
+                        unwritten += 1
             if not cancelled:
                 _tag_earlier(col, nids, skipped)
+        updated -= _refused(skipped)
         msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
         if empty_queries:
             msg += f'\nSkipped empty: {empty_queries}'
@@ -3840,6 +4015,8 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         for line, notes_for in zip(_CLIP_LINES, clips_missed):
             if notes_for:
                 msg += f'\n{line} {notes_for}'
+        if media_errors:
+            msg += f'\nMedia download or save errors: {media_errors}'
         if lost_custom:
             msg += f'\n{_CUSTOM_NEEDS_20} {lost_custom}'
         if lost_audio:
@@ -3860,6 +4037,8 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
             msg += f'\nManga page images added: {images_added}'
         if images_missing:
             msg += f'\nManga page image missing (the page has none): {images_missing}'
+        if context_own:
+            msg += f'\n{_CONTEXT_OWN_LINE} {context_own}'
         if not_found:
             msg += f'\nSentence not found in Aobana (left as it was): {not_found}'
         if ambiguous:
@@ -3883,7 +4062,7 @@ def _run_subs_batch(self, nids, query_field, replace, chain=None):
         if no_answer:
             msg += f'\n{_NO_ANSWER_BATCH} {no_answer}\n{_NO_ANSWER_AGAIN}'
         if errors:
-            msg += f'\nErrors: {errors}'
+            msg += f'\nErrors: {errors}\n{first_error}'
         if cancelled and not_searched:
             msg += f'\nNot searched (canceled): {not_searched}'
         elif halted and not_searched:
@@ -3990,6 +4169,10 @@ def _ik_media(client: ImmersionKitClient, example: Dict[str, Any], context: tupl
         data = list(pool.map(lambda line: client.download(line[1]), lines))
     return [(item, got) for (item, _url), got in zip(lines, data)]
 
+def _ik_lost(example: Dict[str, Any], named, came) -> bool:
+    named = [item for item, _data in named or []]
+    return bool(named) and (not came or (any((item is example for item in named)) and (not any((item is example for item in came)))))
+
 def _ik_sentence_html(client: ImmersionKitClient, example: Dict[str, Any], cfg: Dict[str, Any], context: Optional[tuple]=None, query: str='') -> str:
     furigana = bool(cfg.get('immersionkit_furigana', False))
     strip = bool(cfg.get('immersionkit_strip_names', False))
@@ -4006,7 +4189,6 @@ def _ik_sentence_html(client: ImmersionKitClient, example: Dict[str, Any], cfg: 
 
 def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
     col = self.mw.col
-    media = col.media
     cfg = self.cfg
     for key, attr in (('cat_anime', 'ik_cat_anime'), ('cat_drama', 'ik_cat_drama'), ('cat_games', 'ik_cat_games'), ('require_image', 'ik_req_image'), ('furigana', 'ik_furigana'), ('bold', 'ik_bold'), ('strip_names', 'ik_strip_names'), ('context', 'ik_context_chk'), ('context_images', 'ik_ctx_images'), ('context_audio', 'ik_ctx_audio')):
         cfg['immersionkit_' + key] = bool(getattr(self, attr).isChecked())
@@ -4024,11 +4206,14 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
     deleted = unwritten = 0
     tasks = []
     for nid in nids:
-        note = col.get_note(nid)
+        note = _live_note(col, nid)
+        if note is None:
+            deleted += 1
+            continue
         if _lacks(note, [query_field, reading_field] + list(fields.values()), skipped):
             continue
         q = get_field_value(note, query_field)
-        if not q:
+        if not q or (not card_word(q)[0] and (not _own_lines(note, sent_field, fill_mode))):
             empty_queries += 1
             continue
         why = _nothing_to_fill(note, list(fields.values()), fill_mode)
@@ -4040,7 +4225,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
             tasks.append((nid, q, None, ''))
             continue
         held = None
-        if append and sent_field and (sent_field in note) and note[sent_field].strip():
+        if append and sent_field and (sent_field in note) and (not is_blank(note[sent_field])):
             held = {field_plain(strip_context(line)) for line in split_field_lines(note[sent_field])}
         reading_html = _note_reading(note, reading_field, query_field)
         if reading_unreadable(reading_html, q):
@@ -4050,7 +4235,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         tasks.append((nid, word, held, reading))
     if not tasks:
         _tag_only(self, nids, skipped)
-        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped), parent=self)
+        _batch_report(chain, f'Updated 0 notes.\nSkipped empty: {empty_queries}' + _skipped_lines(skipped, deleted), parent=self)
         return
     stop = threading.Event()
     client = ImmersionKitClient(sleep=stop.wait)
@@ -4094,7 +4279,8 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
                 keep((nid, q, None, 'error:' + str(exc), None))
     cancelled = _run_with_progress(self, 'Immersion Kit', len(tasks), work, stop, lambda: len(kept))
     results = kept.snapshot()
-    updated = no_result = no_image = no_reading = media_errors = context_media_errors = errors = 0
+    updated = no_result = no_image = no_reading = req_lost = media_errors = context_media_errors = errors = 0
+    require_image = bool(cfg.get('immersionkit_require_image', False))
     volume, volume_failed = (_volume(self.cfg), 0)
     first_error = ''
 
@@ -4127,53 +4313,69 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
                 else:
                     no_result += 1
                 continue
-            note = _live_note(col, nid)
-            if note is None:
-                deleted += 1
-                continue
-            unchanged = False
-            changed = write(note, sent_field, got.get('sentence', ''))
-            changed = write(note, fields['translation_field'], str(example.get('translation', '') or '').strip()) or changed
-            changed = write(note, fields['source_field'], got.get('source', '')) or changed
-            for kind, key, tag in (('image', 'image_field', '<img src="%s">'), ('sound', 'audio_field', '[sound:%s]')):
-                field = fields[key]
-                names = []
-                for item, data in got.get(kind) or []:
-                    if data is None:
-                        if item is example:
-                            media_errors += 1
-                        else:
-                            context_media_errors += 1
-                        continue
-                    if not field or field not in note:
-                        continue
-                    name = ik.media_name(item, kind)
-                    if kind == 'sound':
-                        name, data = (audio_volume.named(name, volume), audio_volume.at_volume(data, volume))
-                        if data is None:
-                            unchanged = True
-                            continue
-                    try:
-                        names.append(media.write_data(ensure_media_filename_safe(name), data))
-                    except Exception as exc:
-                        media_errors += 1
-                        self.logger.error(f"Immersion Kit media save failed for '{q}': {exc}")
-                if not names:
-                    changed = _clear_missing_media(note, field, replace) or changed
-                if names:
-                    changed = write(note, field, ''.join((tag % name for name in names)), sep='') or changed
-            volume_failed += unchanged
-            _count_left(note, own[nid], (fields['image_field'], fields['audio_field']), skipped)
-            if changed:
-                _save_note(col, note)
-                updated += 1
-            elif own[nid]:
+            if require_image and any((item is example and data is None for item, data in got.get('image') or [])):
+                req_lost += 1
                 missed.append(nid)
-            else:
-                unwritten += 1
+                continue
+            with _one_note(skipped, self.logger, q):
+                note = _live_note(col, nid)
+                if note is None:
+                    deleted += 1
+                    continue
+                if _lacks(note, fields.values(), skipped):
+                    continue
+                _empty_blanks(note, fields.values())
+                unchanged = False
+                files: Dict[str, List[tuple]] = {'image': [], 'sound': []}
+                for kind in files:
+                    for item, data in got.get(kind) or []:
+                        if data is None:
+                            if item is example:
+                                media_errors += 1
+                            else:
+                                context_media_errors += 1
+                            continue
+                        name = ik.media_name(item, kind)
+                        if kind == 'sound':
+                            name, data = (audio_volume.named(name, volume), audio_volume.at_volume(data, volume))
+                            if data is None:
+                                unchanged = True
+                                continue
+                        files[kind].append((item, name, data))
+                volume_failed += unchanged
+                if replace and any((_ik_lost(example, got.get(kind), [item for item, _name, _data in files[kind]]) for kind in files)):
+                    skipped['kept'] = skipped.get('kept', 0) + 1
+                    missed.append(nid)
+                    continue
+                saved: Dict[str, List[str]] = {'image': [], 'sound': []}
+                for kind in saved:
+                    for item, name, data in files[kind]:
+                        try:
+                            saved[kind].append(_save_media(col, ensure_media_filename_safe(name), data))
+                        except _NotSaved:
+                            if replace or (require_image and item is example and (kind == 'image')):
+                                raise
+                            media_errors += 1
+                changed = write(note, sent_field, got.get('sentence', ''))
+                changed = write(note, fields['translation_field'], str(example.get('translation', '') or '').strip()) or changed
+                changed = write(note, fields['source_field'], got.get('source', '')) or changed
+                for kind, key, tag in (('image', 'image_field', '<img src="%s">'), ('sound', 'audio_field', '[sound:%s]')):
+                    if saved[kind]:
+                        changed = write(note, fields[key], ''.join((tag % name for name in saved[kind])), sep='') or changed
+                    else:
+                        changed = _clear_missing_media(note, fields[key], replace) or changed
+                _count_left(note, own[nid], (fields['image_field'], fields['audio_field']), skipped)
+                if changed:
+                    _save_note(col, note)
+                    updated += 1
+                elif own[nid]:
+                    missed.append(nid)
+                else:
+                    unwritten += 1
         if not cancelled:
             _tag_earlier(col, nids, skipped)
     not_searched = len(tasks) - len(results)
+    updated -= _refused(skipped)
     msg = f"Updated {updated} note{('s' if updated != 1 else '')}."
     if empty_queries:
         msg += f'\nSkipped empty: {empty_queries}'
@@ -4184,6 +4386,8 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
         msg += f'\n{_NO_READING_LINE}: {no_reading}'
     if no_image:
         msg += f'\nNo sentence with an image (Req. Image is on): {no_image}'
+    if req_lost:
+        msg += f"\n{_REQ_LOST_LINE % 'Req. Image'} {req_lost}"
     if media_errors:
         msg += f'\nMedia download or save errors: {media_errors}'
     if context_media_errors:
@@ -4200,7 +4404,7 @@ def _run_immersionkit_batch(self, nids, query_field, replace, chain=None):
     _refresh_after_batch(self.mw, self.browser)
     _batch_report(chain, msg, missed, cancelled, parent=self)
 
-def _write_field_on_query(self, provider: str, query_field: str) -> str:
+def _write_fields(self, provider: str) -> List[tuple]:
     if provider == _PROVIDER_SUBS:
         combos = [('Sentence', self.subs_sentence_field), ('Source', self.subs_source_field), ('Image', self.subs_image_field)]
         if hasattr(self, 'subs_audio_field'):
@@ -4209,10 +4413,17 @@ def _write_field_on_query(self, provider: str, query_field: str) -> str:
         combos = [(name.replace('_field', '').capitalize(), combo) for name, combo in self._ik_field_combos()]
     else:
         combos = [('Sentence', self.nade_sentence_field), ('Image', self.nade_image_field), ('Audio', self.nade_audio_field), ('Translation', self.nade_translation_field)]
-    for label, combo in combos:
-        if _field_or_blank(combo.currentText()) == query_field:
-            return label
-    return ''
+    return [(label, field) for label, field in ((label, _field_or_blank(combo.currentText())) for label, combo in combos) if field]
+
+def _write_field_on_query(self, provider: str, query_field: str) -> str:
+    return next((label for label, field in _write_fields(self, provider) if field == query_field), '')
+
+def _shared_field(self, provider: str) -> tuple:
+    boxes: Dict[str, List[str]] = {}
+    for label, field in _write_fields(self, provider):
+        if not (provider == _PROVIDER_SUBS and label == 'Audio' and (field in boxes)):
+            boxes.setdefault(field, []).append(label)
+    return next(((labels, field) for field, labels in boxes.items() if len(labels) > 1), ([], ''))
 
 def _on_run(self) -> None:
     query_field = self.query_field.currentText().strip() if hasattr(self.query_field, 'currentText') else str(self.query_field.text()).strip()
@@ -4240,6 +4451,10 @@ def _on_run(self) -> None:
         clash = _write_field_on_query(self, name, query_field)
         if clash:
             showWarning(f'The {clash} field is the same as the Query field ({query_field}). Choose another field, or (none).{where}')
+            return
+        labels, shared = _shared_field(self, name) if replace else ([], '')
+        if shared:
+            showWarning(f"The {', '.join(labels[:-1])} and {labels[-1]} fields are the same ({shared}). With Replace, one would overwrite the other. Choose another field, or (none), for one of them.{where}")
             return
     col = self.mw.col
     if getattr(self, 'nids', None) is not None:
@@ -4493,7 +4708,7 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
             return
         held = {field_plain(strip_context(line)) for line in split_field_lines(note[sentence_field])} if append and note[sentence_field].strip() else None
         q_text = get_field_value(note, query_field).strip()
-        if not q_text:
+        if not card_word(q_text)[0]:
             showInfo(f"Query field '{query_field}' is empty; nothing to do.")
             return
         key = str(cfg.get('nadeshiko_api_key', '')).strip()
@@ -4551,9 +4766,24 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
                 why = _miss_reason(misses)
                 _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, 'No Nadeshiko sentence with image and audio (Req. Image & Audio is on).' if why == 'no_media' else _NO_READING_PRESS % ('Nadeshiko', reading) if why == 'reading' else 'No new Nadeshiko sentence found.' if held else 'No Nadeshiko results found.', notes)
                 return
+            if failed and cfg.get('nadeshiko_require_media', False):
+                _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, "The %s of Nadeshiko's sentence could not be downloaded (Req. Image & Audio is on)." % ' and '.join(failed), notes, failed=True)
+                return
             col, note = _hotkey_note(mw, nid)
             if note is None:
                 return
+            failed = [kind for kind in failed if (image_field if kind == 'image' else audio_field) in note]
+            if failed and (not append):
+                _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, _KEPT_PRESS + "The %s of Nadeshiko's sentence could not be downloaded." % ' and '.join(failed), notes, failed=True)
+                return
+            lost = ''.join(('\n(The %s could not be downloaded.)' % kind for kind in failed))
+            if aud_bytes and audio_field:
+                aud_bytes = audio_volume.at_volume(aud_bytes, _volume(cfg))
+                if aud_bytes is None and (not append):
+                    _hotkey_none(mw, _PROVIDER_NADESHIKO, then, tried, _KEPT_PRESS + _VOLUME_FAILED_PRESS, notes, failed=True)
+                    return
+                if aud_bytes is None:
+                    lost += '\n(%s)' % _VOLUME_FAILED_PRESS
 
             def put(field: str, value: str, sep: str='<br>') -> None:
                 note[field] = note[field] + sep + value if append and note[field] else value
@@ -4567,11 +4797,6 @@ def quick_add_nadeshiko_for_current_card(mw, then=None, tried=(), notes=(), appe
                 put(translation_field, translation)
                 updated = True
             media = col.media
-            lost = ''.join(('\n(The %s could not be downloaded.)' % kind for kind in failed))
-            if aud_bytes and audio_field:
-                aud_bytes = audio_volume.at_volume(aud_bytes, _volume(cfg))
-                if aud_bytes is None:
-                    lost += '\n(%s)' % _VOLUME_FAILED_PRESS
             if not img_bytes:
                 updated = _clear_missing_media(note, image_field, not append) or updated
             if not aud_bytes:
@@ -4633,7 +4858,7 @@ def quick_add_subs_for_current_card(mw, then=None, tried=(), notes=(), append: b
         held = held_sentences(note[sentence_field]) if append and note[sentence_field].strip() else None
         held_hits: List[Dict[str, Any]] = []
         q_text = get_field_value(note, query_field).strip()
-        if not q_text:
+        if not card_word(q_text)[0]:
             showInfo(f"Query field '{query_field}' is empty; nothing to do.")
             return
         reading_field = _hotkey_reading_field(fields, last_subs, cfg, query_field)
@@ -4710,6 +4935,9 @@ def quick_add_subs_for_current_card(mw, then=None, tried=(), notes=(), append: b
                 return
             if not text:
                 _hotkey_none(mw, _PROVIDER_SUBS, then, tried, (_NO_READING_PRESS % ('Aobana', unfit[0]) if unfit else _IPLUSONE_PRESS[not_iplusone[0]] if not_iplusone and not_iplusone[0] != 'none' else _CUSTOM_NEEDS_20_PRESS if lost_custom and lost_custom[0] == 'all' else _AUDIO_NEEDS_32_PRESS if lost_audio and lost_audio[0] == 'all' else gone if all_gone else 'No Aobana i+1 sentence found (i+1 only is on).' if _subs_iplusone(cfg) and (not not_iplusone) else ' '.join(['No Aobana sentence with audio found (Req. Audio is on).'] + clips_missed) if cfg.get('subs_require_audio') and had_rows else 'No Aobana results found.') + (' ' + gone if gone and (not all_gone) else ''), notes)
+                return
+            if not append and any((row.get('_clip_lost') for row in rows)):
+                _hotkey_none(mw, _PROVIDER_SUBS, then, tried, _KEPT_PRESS + ' '.join(clips_missed), notes, failed=True)
                 return
             col, note = _hotkey_note(mw, nid)
             if note is None:
@@ -4803,7 +5031,7 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
         source_field = field('source_field', [])
         sentence_field, image_field, audio_field, translation_field, source_field = _off_the_word(query_field, sentence_field, image_field, audio_field, translation_field, source_field)
         q_text = get_field_value(note, query_field).strip() if query_field else ''
-        if not q_text:
+        if not card_word(q_text)[0]:
             showInfo(f"Query field '{query_field}' is empty; nothing to do." if query_field else 'Could not determine the query field.')
             return
         reading_field = _hotkey_reading_field(names, block, cfg, query_field)
@@ -4845,8 +5073,30 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
                 why = _miss_reason(misses)
                 _hotkey_none(mw, _PROVIDER_IMMERSIONKIT, then, tried, 'No Immersion Kit sentence with an image (Req. Image is on).' if why == 'no_image' else _NO_READING_PRESS % ('Immersion Kit', reading) if why == 'reading' else 'No new Immersion Kit sentence found.' if held else 'No Immersion Kit results found.', notes)
                 return
+            if cfg.get('immersionkit_require_image', False) and any((item is example and data is None for item, data in got.get('image') or [])):
+                _hotkey_none(mw, _PROVIDER_IMMERSIONKIT, then, tried, "The image of Immersion Kit's sentence could not be downloaded (Req. Image is on).", notes, failed=True)
+                return
             col, note = _hotkey_note(mw, nid)
             if note is None:
+                return
+            kept, files = ([], {})
+            for kind, target, word in (('image', image_field, 'image'), ('sound', audio_field, 'audio')):
+                named = got.get(kind) or [] if target and target in note else []
+                came = [(item, ik.media_name(item, kind), data) for item, data in named if data]
+                if _ik_lost(example, named, [item for item, _name, _data in came]):
+                    kept.append("The %s of Immersion Kit's sentence could not be downloaded." % word)
+                if len(came) < len(named):
+                    lost += '\n(The %s could not be downloaded.)' % word
+                if kind == 'sound':
+                    turned = [(item, audio_volume.named(name, _volume(cfg)), audio_volume.at_volume(data, _volume(cfg))) for item, name, data in came]
+                    came = [one for one in turned if one[2]]
+                    if len(came) < len(turned):
+                        lost += '\n(%s)' % _VOLUME_FAILED_PRESS
+                        if not kept and _ik_lost(example, named, [item for item, _name, _data in came]):
+                            kept.append(_VOLUME_FAILED_PRESS)
+                files[kind] = came
+            if kept and (not append):
+                _hotkey_none(mw, _PROVIDER_IMMERSIONKIT, then, tried, _KEPT_PRESS + ' '.join(kept), notes, failed=True)
                 return
 
             def put(field: str, value: str, sep: str='<br>') -> None:
@@ -4865,14 +5115,7 @@ def quick_add_immersionkit_for_current_card(mw, then=None, tried=(), notes=(), a
             for kind, target, tag in (('image', image_field, '<img src="%s">'), ('sound', audio_field, '[sound:%s]')):
                 if not target or target not in note:
                     continue
-                if any((data is None for _item, data in got.get(kind) or [])):
-                    lost += '\n(The %s could not be downloaded.)' % ('audio' if kind == 'sound' else kind)
-                files = [(ik.media_name(item, kind), data) for item, data in got.get(kind) or [] if data]
-                if kind == 'sound':
-                    files = [(audio_volume.named(name, _volume(cfg)), audio_volume.at_volume(data, _volume(cfg))) for name, data in files]
-                    if any((data is None for _name, data in files)):
-                        lost += '\n(%s)' % _VOLUME_FAILED_PRESS
-                names = [col.media.write_data(ensure_media_filename_safe(name), data) for name, data in files if data]
+                names = [col.media.write_data(ensure_media_filename_safe(name), data) for _item, name, data in files[kind]]
                 if names:
                     put(target, ''.join((tag % name for name in names)), '')
                     updated = True

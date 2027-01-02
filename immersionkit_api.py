@@ -9,7 +9,7 @@ import requests
 from .aobana_api import _hira
 DEFAULT_BASE_URL = 'https://apiv2.immersionkit.com'
 MEDIA_BASE_URL = 'https://immersionkit.s3.bhs.io.cloud.ovh.net/media'
-_API_USER_AGENT = 'AobanaReibun/2.1 (+https://www.immersionkit.com)'
+_API_USER_AGENT = 'AobanaReibun/2.2 (+https://www.immersionkit.com)'
 PACE_S = 2.0
 RATE_LIMIT_WAIT_S = 10.0
 RATE_LIMIT_RETRIES = 3
@@ -122,7 +122,9 @@ class ImmersionKitClient:
         try:
             resp = requests.get(url, headers={'User-Agent': _API_USER_AGENT}, timeout=timeout)
             resp.raise_for_status()
-            return resp.content
+            if str((getattr(resp, 'headers', None) or {}).get('Content-Type', '')).startswith('text/'):
+                return None
+            return resp.content or None
         except Exception:
             return None
 _LEAD_TAG_RE = re.compile('^\\s*\\[[A-Za-z0-9 ]{1,12}\\][\\s\u3000]*')
